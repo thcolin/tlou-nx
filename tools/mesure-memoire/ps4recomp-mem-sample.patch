@@ -1,5 +1,5 @@
 diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
-index 1935cd7..e480754 100644
+index 1935cd7..b6da3e2 100644
 --- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
 +++ b/pkg/runtime/kernel/memory/ps4_direct_mem.c
 @@ -6,6 +6,7 @@
@@ -10,7 +10,7 @@ index 1935cd7..e480754 100644
  #include <sys/mman.h>
  #if defined(__APPLE__)
  #include <mach/mach.h>
-@@ -204,6 +205,152 @@ static bool guest_read(const GuestContext *proc, uint64_t addr, void *out, size_
+@@ -204,6 +205,167 @@ static bool guest_read(const GuestContext *proc, uint64_t addr, void *out, size_
      return true;
  }
  
@@ -95,7 +95,22 @@ index 1935cd7..e480754 100644
 +    return crc;
 +}
 +
++// The game's own "Give All Chapters" debug option, in the 1.11 executable: it lists every chapter
++// whatever the save has reached. Written only when the option's name is where 1.11 has it.
++#define GIVE_ALL_CHAPTERS_NAME 0x108ec67
++#define GIVE_ALL_CHAPTERS_FLAG 0x1569429
++static const GuestContext *g_start_task_proc;
++
++static void give_all_chapters(void) {
++    static const char label[] = "Give All Chapters";
++    const GuestContext *proc = g_start_task_proc;
++    const bool known = proc && proc->mem_base && memcmp(proc->mem_base + GIVE_ALL_CHAPTERS_NAME, label, sizeof(label)) == 0;
++    if (known) proc->mem_base[GIVE_ALL_CHAPTERS_FLAG] = 1;
++    fprintf(stderr, "[start-task] all chapters: %s\n", known ? "on" : "unknown executable");
++}
++
 +static bool start_task_apply(const char *name) {
++    give_all_chapters();
 +    static uint8_t *records[4096];
 +    const uint32_t wanted = task_sid32(name);
 +    const uint64_t page = vm_page_size;
@@ -163,12 +178,13 @@ index 1935cd7..e480754 100644
  void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
      const GuestContext *proc = ctx ? (ctx->process_ctx ? ctx->process_ctx : ctx) : NULL;
      uint64_t pp_size = 0, sdk = 0, mp_addr = 0, mp_size = 0, flex_ptr = 0, flex = 0, ext1_ptr = 0, ext2_ptr = 0;
-@@ -254,6 +401,10 @@ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
+@@ -254,6 +416,11 @@ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
      g_direct_size = total;
      g_direct_configured = true;
      pthread_mutex_unlock(&g_direct_mutex);
 +#if defined(__APPLE__)
 +    dm_phys_init();
++    g_start_task_proc = proc;
 +    mem_sample_start();
 +#endif
  }

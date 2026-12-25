@@ -38,4 +38,4 @@ Arrêter la voie PS3 : même avec un gros travail sur les SPU, un jeu fluide n'e
 
 ## Décision du 2026-12-25
 
-Voie PS3 arrêtée. La mesure se fait sur le dump `CUSA00552` 1.11, celui des dépôts cités. Outil : `tools/mesure-memoire/`, un patch sur `Liawyer/TLOU-Remastered-Mac` `7ca6c3f`, relevé avec `PS4_MEM_SAMPLE=<secondes>`.
+Voie PS3 arrêtée. La mesure se fait sur le dump européen `CUSA00556` 1.11. Outil : `tools/mesure-memoire/`, un patch sur `Liawyer/TLOU-Remastered-Mac` `7ca6c3f`, relevé avec `PS4_MEM_SAMPLE=<secondes>`.

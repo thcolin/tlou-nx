@@ -1,0 +1,8 @@
+build/
+generated/
+*.iso
+*.7z
+*.pkg
+*.elf
+*.self
+*.nro

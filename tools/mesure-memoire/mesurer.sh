@@ -14,7 +14,7 @@ for niveau in "$@"; do
   out=$ps4/niveaux/$niveau
   rm -rf "$out"; mkdir -p "$out"; cp -R "$ps4/profil" "$out/data"
   "$ici/lancer.sh" "$ps4/mac-111" "$ps4/jeu" "$out" & pid=$!
-  sleep 32
+  sleep 50
   echo "$niveau" > "$out/niveau.txt"; sleep 1
   # Titre, The Last of Us, Chapitres, le chapitre, le sous-chapitre, difficulté, sans sauvegarde, oui
   pad "$X" "w 3000" "$X" "w 2500" "$BAS" "w 700" "$BAS" "w 700" "shot" "$X" "w 2000" "shot" "$X" "w 2000" \

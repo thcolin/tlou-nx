@@ -10,7 +10,7 @@ X="p 4000 100"; BAS="p 40 80"; GAUCHE="p 80 80"; CARRE="p 8000 100"
 rm -rf "$out/data" "$out/captures"; mkdir -p "$out"; cp -R "$ps4/profil" "$out/data"
 "$ici/lancer.sh" "$out/mac-111" "$ps4/jeu" "$out" & pid=$!
 trap 'kill $pid 2>/dev/null' EXIT
-sleep 32
+sleep 50
 for niveau in "$@"; do
   echo "$niveau" > "$out/niveau.txt"; sleep 1
   pad "$X" "w 3000" "$X" "w 2500" "$BAS" "w 700" "$BAS" "w 700" "$X" "w 2000" "$X" "w 2000" \

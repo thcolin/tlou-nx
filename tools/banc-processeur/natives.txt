@@ -1,0 +1,20 @@
+# adresse, remplaçant (commun/soutien.c). Imports purs, comme dans OlympusPort.
+0x1085eb0 n_memcpy
+0x1085fe0 n_memcpy
+0x1085fd0 n_memset
+0x209c0a0 n_memcpy
+0x209c060 n_memcpy
+0x209c920 n_memset
+0x1e0c0a0 n_memcpy
+0x1e0c060 n_memcpy
+0x1e0c920 n_memset
+0x20bcb90 n_memcmp
+0x1e2cb90 n_memcmp
+0x1085fa0 n_strlen
+0x1085e70 n_strncpy
+0x1085e50 n_strcmp
+# verrous : libres dans une capture, donc sans effet
+0x1087520 n_zero
+0x1088350 n_zero
+0x1086430 n_zero
+0x1088360 n_zero

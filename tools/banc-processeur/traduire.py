@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Traduit des fonctions de The Last of Us en C avec x64recomp et les passes d'OlympusPort.
+
+Usage : traduire.py <copie d'OlympusPort> <guest_image.bin> <eboot.bin> <dossier des code_NNN.s> <fichier d'adresses> <sortie>
+Mêmes étapes que scripts/recompile_all.py puis scripts/pacote.py, sauf quatre étapes propres à God of War III
+(game_patches, game_hooks, frame_stages, import_calls). Les appels directs sont suivis jusqu'au bout.
+
+L'image du jeu est liée à l'adresse 0 et ses données contiennent déjà des adresses absolues : chaque accès passe
+donc par X64_HOTE(adresse) = base + adresse (banc_memoire.h), là où OlympusPort lit l'adresse telle quelle.
+"""
+import re, shutil, struct, subprocess, sys
+from pathlib import Path
+
+OL, IMAGE, EBOOT, ASM, GRAINES, SORTIE = [Path(a).resolve() for a in sys.argv[1:7]]
+sys.path[:0] = [str(OL), str(OL / 'scripts'), str(OL / 'tools/x64recomp')]
+import ehframe  # noqa: E402
+import scripts.add_missing_functions as amf  # noqa: E402
+from scripts.add_cluster_auto import translate, HEADER  # noqa: E402
+from recompiler import X64Recompiler  # noqa: E402
+import promote_regs  # noqa: E402
+sys.path.insert(1, str(Path(__file__).resolve().parent))
+import simd_ajouts  # noqa: E402
+
+image = IMAGE.read_bytes()
+
+
+def entete_ehframe():
+    d = EBOOT.read_bytes()
+    b = 32 + 32 * struct.unpack_from('<H', d, 24)[0]
+    phoff, = struct.unpack_from('<Q', d, b + 0x20)
+    es, n = struct.unpack_from('<HH', d, b + 0x36)
+    for i in range(n):
+        t, _, _, va = struct.unpack_from('<IIQQ', d, b + phoff + i * es)
+        if t == 0x6474e550:
+            return va
+
+
+bornes = dict(ehframe.function_ranges(image, entete_ehframe(), 0, 0))
+at = 0x1c00000
+while (at := image.find(b'\x01\x1b\x03\x3b', at)) >= 0:
+    try:
+        bornes.update({s: n for s, n in ehframe.function_ranges(image, at, 0, 0).items() if 0x1c00000 <= s < len(image) and n})
+    except Exception:
+        pass
+    at += 4
+connues = sorted({int(m, 16) for f in ASM.glob('code_*.s') for m in re.findall(r'^\.globl _fn_0x([0-9a-f]+)$', f.read_text(), re.M)})
+debuts = sorted(bornes)
+import bisect  # noqa: E402
+for i, a in enumerate(connues[:-1]):  # sans .eh_frame : jusqu'à la fonction suivante
+    k = bisect.bisect_right(debuts, a) - 1
+    if a not in bornes and not (k >= 0 and a < debuts[k] + bornes[debuts[k]]):
+        bornes[a] = min(connues[i + 1] - a, 0x4000)
+amf._RANGES, amf._STARTS = bornes, sorted(bornes)
+
+origine = X64Recompiler.mem_addr_expr
+
+
+def adresse(self, ins, op_idx=1):
+    r = origine(self, ins, op_idx)
+    if ins.is_ip_rel_memory_operand and not r.startswith('X64_ADDR') and amf_m(ins) not in ('LEA', 'NOP'):
+        return f'X64_ADDR({r}, 0x{ins.ip:x})'
+    return r
+
+
+from iced_x86 import Mnemonic  # noqa: E402
+NOMS = {getattr(Mnemonic, k): k for k in dir(Mnemonic) if not k.startswith('_')}
+amf_m = lambda ins: NOMS.get(ins.mnemonic)  # noqa: E731
+X64Recompiler.mem_addr_expr = adresse
+traduire_ins = X64Recompiler.translate_instruction
+
+
+def traduire_simple(self, ins):
+    s = simd_ajouts.SIMPLES.get(amf_m(ins))
+    return [s] if s else traduire_ins(self, ins)
+
+
+X64Recompiler.translate_instruction = traduire_simple
+
+natives = {}
+if len(sys.argv) > 7:
+    for l in Path(sys.argv[7]).read_text().split('\n'):
+        if l.strip() and not l.startswith('#'):
+            a, nom = l.split()
+            natives[int(a, 16)] = nom
+
+todo = [int(l.split()[0], 16) for l in GRAINES.read_text().split('\n') if l.strip() and not l.startswith('#')]
+rec = X64Recompiler(b'', 0)
+rec.functions = {}
+rec.jump_tables = amf.JUMP_TABLES
+faites, instr = {}, 0
+while todo:
+    f = todo.pop()
+    if f in faites or f in natives or not 0 < f < 0x2146000:
+        continue
+    faites[f] = translate(rec, image, f)
+    amf.JUMP_TABLES.clear()  # certaines tables détectées dépassent la fonction de très loin
+    for m in re.finditer(r'x64_dispatch\(ctx, 0x([0-9a-f]+)ULL\)', faites[f]):
+        todo.append(int(m.group(1), 16))
+
+GAME = OL / 'switch/source/game'
+shutil.rmtree(GAME, ignore_errors=True)
+GAME.mkdir(parents=True)
+fns, taille = sorted(faites), 60
+for i in range(0, len(fns), taille):
+    lot = fns[i:i + taille]
+    (GAME / f'game_{i // taille:03d}.c').write_text(
+        HEADER.replace('../include/', '../../include/') + '\n'.join(f'void f_0x{f:x}(X64Ctx *ctx);' for f in lot) +
+        '\n\n' + '\n\n'.join(faites[f] for f in lot) + '\n')
+for p in sorted(GAME.glob('game_*.c')):
+    promote_regs.process(p)
+print('vecteurs promus', promote_regs.STATS)
+for passe in ['direct_calls', 'abi_calls', 'live_calls', 'shuffles', 'spin_local', 'inline_leaves', 'pshufb_tbl', 'perm_neon', 'ret_rip']:
+    r = subprocess.run([sys.executable, str(OL / f'scripts/{passe}.py')], capture_output=True, text=True)
+    print(passe, ':', (r.stdout.strip().split('\n') or [''])[-1][:200], r.stderr[-1500:])
+    if r.returncode:
+        sys.exit(1)
+
+PILE = re.compile(r'\*\(uint64_t\*\)(R_rsp|ctx->rsp)\b')
+TEXTE = re.compile(r'\((const )?void ?\*\)(R_rdi|R_rsi|ctx->rdi|ctx->rsi)\b')
+DP = re.compile(r'/\*DP([0-9A-F]{2})\*/ (?=.*XV_f32\(a\)).*')
+STOS = re.compile(r'\*\((uint\d+_t)\*\)(R_rdi|ctx->rdi)\b')
+SORTIE.mkdir(parents=True, exist_ok=True)
+for v in SORTIE.glob('*'):
+    v.unlink()
+non = {}
+for p in sorted(GAME.glob('*')):
+    t = p.read_text()
+    t = PILE.sub(r'*(uint64_t*)X64_HOTE(\1)', t)
+    t = TEXTE.sub(lambda m: f'({m.group(1) or ""}void*)X64_HOTE({m.group(2)})', t)
+    t = STOS.sub(r'*(\1*)X64_HOTE(\2)', t)
+    t = DP.sub(lambda m: f"r = xv_dp4(a, b, {int(m.group(1), 16) >> 4}, {int(m.group(1), 16) & 15});", t)
+    t = t.replace('#include "../../include/runtime_nx.h"', '#include "simd_ajouts.h"').replace('../../include/x64ctx.h', 'x64ctx.h')
+    for m in re.finditer(r'x64_unimpl\(ctx, 0x([0-9a-f]+)ULL, "(\w+)"\)', t):
+        non.setdefault(m.group(2), []).append(m.group(1))
+    (SORTIE / p.name).write_text(t)
+lignes = ['#include "x64ctx.h"'] + [f'void f_0x{f:x}(X64Ctx *);' for f in fns] + [f'void {n}(X64Ctx *);' for n in set(natives.values())]
+table = sorted([(f, f'f_0x{f:x}') for f in fns] + list(natives.items()))
+lignes += ['const X64DispatchEntry g_x64_dispatch_table[] = {'] + [f'    {{0x{a:x}ULL, {n}}},' for a, n in table] + \
+          ['};', 'const size_t g_x64_dispatch_count = sizeof(g_x64_dispatch_table) / sizeof(g_x64_dispatch_table[0]);', '']
+(SORTIE / 'table.c').write_text('\n'.join(lignes))
+print(len(fns), 'fonctions ; non traduites :', {k: len(v) for k, v in non.items()})

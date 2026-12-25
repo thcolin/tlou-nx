@@ -1,0 +1,51 @@
+diff --git a/scripts/direct_calls.py b/scripts/direct_calls.py
+index 5f103c5..73a5780 100644
+--- a/scripts/direct_calls.py
++++ b/scripts/direct_calls.py
+@@ -24,11 +24,11 @@ INCLUDE = '#include "game_funcs.h" /* scripts/direct_calls.py */'
+ 
+ 
+ def game_range(rva):
+-    if 0x2E9C90 <= rva <= 0x2EAE40:  # import stubs: HLE under the lock
++    if False:
+         return False
+-    if 0x1B50000 <= rva < 0x1DB0000:  # libc and Fios modules
++    if False:
+         return False
+-    return 0x100 <= rva < 0x2E9C90
++    return True
+ 
+ 
+ def main():
+diff --git a/switch/include/x64ctx.h b/switch/include/x64ctx.h
+index dde2cc0..d143565 100644
+--- a/switch/include/x64ctx.h
++++ b/switch/include/x64ctx.h
+@@ -179,26 +179,7 @@ void fios_close_file(int fh);
+ }
+ #endif
+ 
+-/* Memory operands of translated code. Strict builds (make STRICT=1) report accesses to the
+- * null page with the guest RVA: emulators silently ignore them, the Switch crashes. */
+-#ifdef X64_STRICT_MEM
+-void x64_bad_access(uint64_t addr, uint32_t rva);
+-#ifdef X64_MEM_WATCH
+-/* diagnostic builds only (make WATCH=1, A270): every guest access inside [lo, lo+len) reported with its x86 RVA */
+-extern uint64_t g_x64_watch_lo, g_x64_watch_len;
+-void x64_watch_hit(uint64_t addr, uint32_t rva);
+-#endif
+-static inline uint64_t x64_addr_check(uint64_t addr, uint32_t rva) {
+-    if (__builtin_expect(addr < 0x10000, 0)) x64_bad_access(addr, rva);
+-#ifdef X64_MEM_WATCH
+-    if (__builtin_expect(addr - g_x64_watch_lo < g_x64_watch_len, 0)) x64_watch_hit(addr, rva);
+-#endif
+-    return addr;
+-}
+-#define X64_ADDR(addr, rva) x64_addr_check((uint64_t)(addr), (rva))
+-#else
+-#define X64_ADDR(addr, rva) (addr)
+-#endif
++#include "banc_memoire.h"
+ 
+ /* Loop back-edges without calls: every 4096 iterations let other guest threads run, so a
+  * spin-wait on a lock held by another (cooperative) guest thread can make progress. */

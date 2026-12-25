@@ -2,6 +2,7 @@
 """Traduit des fonctions de The Last of Us en C avec x64recomp et les passes d'OlympusPort.
 
 Usage : traduire.py <copie d'OlympusPort> <guest_image.bin> <eboot.bin> <dossier des code_NNN.s> <fichier d'adresses> <sortie>
+AMELIORER=drapeaux,scalaire,ymm : traduction d'ameliorations.py au lieu de celle d'OlympusPort.
 Mêmes étapes que scripts/recompile_all.py puis scripts/pacote.py, sauf quatre étapes propres à God of War III
 (game_patches, game_hooks, frame_stages, import_calls). Les appels directs sont suivis jusqu'au bout.
 
@@ -20,6 +21,10 @@ from recompiler import X64Recompiler  # noqa: E402
 import promote_regs  # noqa: E402
 sys.path.insert(1, str(Path(__file__).resolve().parent))
 import simd_ajouts  # noqa: E402
+import os  # noqa: E402
+OPTIONS = tuple(x for x in os.environ.get('AMELIORER', '').split(',') if x)
+if OPTIONS:
+    import ameliorations
 
 image = IMAGE.read_bytes()
 
@@ -92,7 +97,7 @@ while todo:
     f = todo.pop()
     if f in faites or f in natives or not 0 < f < 0x2146000:
         continue
-    faites[f] = translate(rec, image, f)
+    faites[f] = ameliorations.traduire(rec, image, f, OPTIONS) if OPTIONS else translate(rec, image, f)
     amf.JUMP_TABLES.clear()  # certaines tables détectées dépassent la fonction de très loin
     for m in re.finditer(r'x64_dispatch\(ctx, 0x([0-9a-f]+)ULL\)', faites[f]):
         todo.append(int(m.group(1), 16))
@@ -118,6 +123,7 @@ for passe in ['direct_calls', 'abi_calls', 'live_calls', 'shuffles', 'spin_local
 PILE = re.compile(r'\*\(uint64_t\*\)(R_rsp|ctx->rsp)\b')
 TEXTE = re.compile(r'\((const )?void ?\*\)(R_rdi|R_rsi|ctx->rdi|ctx->rsi)\b')
 DP = re.compile(r'/\*DP([0-9A-F]{2})\*/ (?=.*XV_f32\(a\)).*')
+SCAL = re.compile(r'/\*SC(f32|f64)\*/ r\[0\] = (.*);$', re.M)
 STOS = re.compile(r'\*\((uint\d+_t)\*\)(R_rdi|ctx->rdi)\b')
 SORTIE.mkdir(parents=True, exist_ok=True)
 for v in SORTIE.glob('*'):
@@ -129,6 +135,10 @@ for p in sorted(GAME.glob('*')):
     t = TEXTE.sub(lambda m: f'({m.group(1) or ""}void*)X64_HOTE({m.group(2)})', t)
     t = STOS.sub(r'*(\1*)X64_HOTE(\2)', t)
     t = DP.sub(lambda m: f"r = xv_dp4(a, b, {int(m.group(1), 16) >> 4}, {int(m.group(1), 16) & 15});", t)
+    if OPTIONS:
+        t = ameliorations.finir(t)
+    t = t.replace('/*PV*/ r[0] = a[0] + b[0];', 'r = xv_permilvar(a, b);')
+    t = SCAL.sub(lambda m: f'r = xv_bas_{m[1]}({m[2]});', t)
     t = t.replace('#include "../../include/runtime_nx.h"', '#include "simd_ajouts.h"').replace('../../include/x64ctx.h', 'x64ctx.h')
     for m in re.finditer(r'x64_unimpl\(ctx, 0x([0-9a-f]+)ULL, "(\w+)"\)', t):
         non.setdefault(m.group(2), []).append(m.group(1))
@@ -138,4 +148,6 @@ table = sorted([(f, f'f_0x{f:x}') for f in fns] + list(natives.items()))
 lignes += ['const X64DispatchEntry g_x64_dispatch_table[] = {'] + [f'    {{0x{a:x}ULL, {n}}},' for a, n in table] + \
           ['};', 'const size_t g_x64_dispatch_count = sizeof(g_x64_dispatch_table) / sizeof(g_x64_dispatch_table[0]);', '']
 (SORTIE / 'table.c').write_text('\n'.join(lignes))
+if OPTIONS:
+    print('améliorations', ameliorations.STATS)
 print(len(fns), 'fonctions ; non traduites :', {k: len(v) for k, v in non.items()})

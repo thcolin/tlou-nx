@@ -24,9 +24,11 @@ def lire(chemin):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('fichiers', nargs='+'); ap.add_argument('--sortie'); ap.add_argument('--garder')
+    ap.add_argument('fichiers', nargs='+'); ap.add_argument('--sortie'); ap.add_argument('--garder'); ap.add_argument('--seule', type=int)
     a = ap.parse_args()
     l = [c for f in a.fichiers for c in lire(f)]
+    if a.seule is not None:
+        l = [l[a.seule]]
     if a.garder:
         bon = collections.defaultdict(set)
         for r in csv.DictReader(open(a.garder)):

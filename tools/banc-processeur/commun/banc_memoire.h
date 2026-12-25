@@ -12,5 +12,10 @@ register uint64_t x64_base __asm__("x28");
 extern uint64_t x64_base;
 #define X64_HOTE(a) ((uint64_t)(a) + x64_base)
 #endif
+#ifdef BANC_TRACE // divergence.sh : la suite des accès, pour trouver le premier qui diffère entre deux versions
+uint64_t banc_tracer(uint64_t adresse, uint32_t rva);
+#define X64_ADDR(a, rva) banc_tracer((uint64_t)(a), (rva))
+#else
 #define X64_ADDR(a, rva) X64_HOTE(a)
+#endif
 #endif

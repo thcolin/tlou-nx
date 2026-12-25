@@ -1,15 +1,14 @@
 #!/bin/bash
-# Prépare le dossier de construction du NRO. Avec « make » en dernier argument, compile aussi.
-# Usage : construire-switch.sh <etape1> <code traduit> <dossier de construction> [make]
+# Fait le NRO avec les variantes données, dans l'ordre où la console les mesurera.
+# Usage : construire-switch.sh <etape1> <dossier de construction> <variante>...   (objets faits par variante.sh)
 set -eu
 ici=$(cd "$(dirname "$0")" && pwd)
-e=$1 trad=$2 b=$3
-mkdir -p "$b/include" "$b/jeu"
-rsync -a --delete "$trad/" "$b/jeu/"
-rsync -a "$ici/switch/Makefile" "$ici/switch/main.c" "$ici/commun/rejoue.c" "$ici/commun/soutien.c" "$e/OlympusPort/switch/source/clocks_nx.c" "$b/"
-rsync -a "$ici"/commun/*.h "$e"/OlympusPort/switch/include/{x64ctx,x64simd,gow3_settings}.h "$b/include/"
+e=$1 b=$2; shift 2
+rm -rf "$b/var"; mkdir -p "$b/include" "$b/var"
+rsync -a "$ici/switch/Makefile" "$ici/switch/main.c" "$ici/commun/rejoue.c" "$e/OlympusPort/switch/source/clocks_nx.c" "$b/"
+rsync -a "$ici"/commun/*.h "$e"/OlympusPort-banc/switch/include/{x64ctx,x64simd,gow3_settings}.h "$b/include/"
 sed -i.bak 's#"../include/gow3_settings.h"#"gow3_settings.h"#' "$b/clocks_nx.c"; rm "$b/clocks_nx.c.bak"
-[ "${4:-}" = make ] || { echo "prêt : DEVKITPRO=/opt/devkitpro make -C $b -j10"; exit 0; }
+for n in "$@"; do cp "$e/var/$n.o" "$b/var/"; echo "V($n)"; done > "$b/variantes.h"
 export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
-PATH=$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH make -C "$b" -j"$(getconf _NPROCESSORS_ONLN)" tlou-banc.nro
+PATH=$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH make -C "$b" -j6 tlou-banc.nro
 ls -la "$b/tlou-banc.nro"

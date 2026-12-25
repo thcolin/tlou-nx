@@ -65,16 +65,12 @@ int main(int argc, char **argv) {
     rejoue_essai = getenv("BANC_ESSAI") != NULL;
     recomp_init_dispatch_table();
     FILE *f = fopen(argv[2], "w");
-    fprintf(f, "version,capture,fonction,scene,differences,chaud_ns,froid_donnees_ns,froid_ns,lignes,jeu_ns,poids\n");
-    extern const X64DispatchEntry g_x64_dispatch_table[]; extern const size_t g_x64_dispatch_count;
-    uint64_t a = ~0ull, b = 0;
-    for (size_t i = 0; i < g_x64_dispatch_count; i++) {
-        uint64_t p = (uint64_t)g_x64_dispatch_table[i].func;
-        if (p < a) a = p;
-        if (p > b) b = p;
-    }
-    int r = rejouer(argv[1], f, "x64recomp", lancer_x64recomp, a, b - a + 4096);
-    int s = rejoue_essai ? 0 : rejouer(argv[1], f, "ps4recomp", lancer_ps4recomp, (uint64_t)g_code_debut, (uint64_t)(g_code_fin - g_code_debut));
+    fprintf(f, "version,capture,fonction,scene,differences,chaud_ns,froid_donnees_ns,froid_ns,lignes,jeu_ns,poids,empreinte\n");
+    uint64_t a, b;
+    bornes_x64recomp(&a, &b);
+    if (charger(argv[1])) return 1;
+    int r = rejouer(f, "x64recomp", lancer_x64recomp, a, b - a);
+    int s = rejoue_essai ? 0 : rejouer(f, "ps4recomp", lancer_ps4recomp, (uint64_t)g_code_debut, (uint64_t)(g_code_fin - g_code_debut));
     fclose(f);
     printf("x64recomp : %d differentes ; ps4recomp : %d differentes\n", r, s);
     return r || s;

@@ -16,6 +16,15 @@ void gow3_log_flush(void) { if (g_gow3_log_file) fflush(g_gow3_log_file); }
 void nx_clock_tick(char *ligne, size_t taille);
 unsigned nx_clock_get_mhz(int m);
 
+// variantes.h : une ligne V(nom) par objet fait par variante.sh
+#define V(nom) void lancer_##nom(X64Ctx *, uint64_t); void bornes_##nom(uint64_t *, uint64_t *);
+#include "variantes.h"
+#undef V
+static const struct { const char *nom; Lanceur lance; void (*bornes)(uint64_t *, uint64_t *); } variantes[] = {
+#define V(nom) {#nom, lancer_##nom, bornes_##nom},
+#include "variantes.h"
+};
+
 static PadState pad;
 static FILE *sortie;
 
@@ -109,20 +118,20 @@ int main(void) {
     printf("Banc processeur TLOU. + pour arreter.\n");
     if (!sortie) printf("Dossier " DOSSIER " absent.\n");
     else {
-        fprintf(sortie, "version,capture,fonction,scene,differences,chaud_ns,froid_donnees_ns,froid_ns,lignes,jeu_ns,poids\n");
+        fprintf(sortie, "version,capture,fonction,scene,differences,chaud_ns,froid_donnees_ns,froid_ns,lignes,jeu_ns,poids,empreinte\n");
         pf_continuer();
         svcSleepThread(1000000000ll);
         pf_note("debut");
-        uint64_t a = ~0ull, b = 0;
-        for (size_t i = 0; i < g_x64_dispatch_count; i++) {
-            const uint64_t p = (uint64_t)g_x64_dispatch_table[i].func;
-            if (p < a) a = p;
-            if (p > b) b = p;
-        }
         const uint64_t t = armGetSystemTick();
-        const int r = rejouer(DOSSIER "captures.bin", sortie, "switch", lancer_x64recomp, a, b - a + 4096);
+        rejoue_court = 1;
+        if (!charger(DOSSIER "captures.bin"))
+            for (size_t i = 0; i < sizeof variantes / sizeof *variantes && pf_continuer(); i++) {
+                uint64_t a, b;
+                variantes[i].bornes(&a, &b);
+                rejouer(sortie, variantes[i].nom, variantes[i].lance, a, b - a);
+            }
         char l[96];
-        snprintf(l, sizeof l, "fin : %d differentes, %.0f s", r, pf_ns(armGetSystemTick() - t) / 1e9);
+        snprintf(l, sizeof l, "fin, %.0f s", pf_ns(armGetSystemTick() - t) / 1e9);
         pf_note(l);
         liberer();
         fclose(sortie);

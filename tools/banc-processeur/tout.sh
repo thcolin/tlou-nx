@@ -7,8 +7,11 @@
 #   2. tout.sh <etape1>
 #   3. scenes.sh <etape1> <etape1>/app-capture <prise> 500 ; piles.py --json <prise>/uni/piles.json, puis mil
 #   4. banc.sh <etape1> <captures.bin> <mac.csv>          rejeu sur le Mac, x64recomp et PS4Recomp
-#   5. construire-switch.sh <etape1> <etape1>/trad-banc <dossier> ; verifier-gcc.sh ; construire-switch.sh ... make
-#   6. bilan.py <prise> <mac.csv> <switch.csv>
+#   5. elaguer.py ; variante.sh ou pgo.sh, une fois par variante ; essayer.sh pour les vérifier sur le Mac
+#   6. construire-switch.sh <etape1> <dossier> <variante>...
+#   7. comparer.py <prise> <mac.csv> <console.csv> --memes <essayer.csv>
+# Version rapide du code traduit : AMELIORER=drapeaux,scalaire,ymm traduire.py, puis appels.py, puis reecrire.py.
+# Pour prouver qu'elle ne change rien : appels.py --preuve, preuve.py, essayer.sh.
 set -eu
 ici=$(cd "$(dirname "$0")" && pwd); e=$1
 [ -e "$e/graines.txt" ] || python3 - "$e/mac-111" > "$e/graines.txt" <<'P'

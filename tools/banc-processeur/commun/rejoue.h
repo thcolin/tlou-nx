@@ -19,8 +19,12 @@ void pf_froid_code(uint64_t adresse, uint64_t taille);  // instructions hors de 
 void pf_note(const char *ligne);                        // avancement, à l'écran
 int pf_continuer(void);
 
-int rejouer(const char *captures, FILE *sortie, const char *nom, Lanceur lance, uint64_t code, uint64_t taille_code);
+int charger(const char *captures);
+int rejouer(FILE *sortie, const char *nom, Lanceur lance, uint64_t code, uint64_t taille_code);
 void lancer_x64recomp(X64Ctx *ctx, uint64_t fonction);
+void bornes_x64recomp(uint64_t *a, uint64_t *b);
 extern int rejoue_detail; // 1 : écrit les différences
+extern int rejoue_court;  // 1 : sans la mesure « données froides »
+void apprendre(Lanceur lance);   // PGO : exécute les captures de numéro pair
 extern int rejoue_essai;  // 1 : un seul tour par capture, sans chronomètre
 #endif

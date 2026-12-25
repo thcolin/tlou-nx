@@ -4,7 +4,7 @@ import re, sys
 from pathlib import Path
 e, s = Path(sys.argv[1]), Path(sys.argv[2])
 s.mkdir(parents=True, exist_ok=True)
-UN = re.compile(r'__builtin_shuffle\(((?:XV_u64\(\w+\))|\w+), \(xv_u(?:32|64)\)\{([\d, ]+)\}\)')
+UN = re.compile(r'__builtin_shuffle\(((?:XV_u64\(\w+\))|(?:\(xv_f32\))?\w+), \(xv_u(?:32|64)\)\{([\d, ]+)\}\)')
 DEUX = re.compile(r'__builtin_shuffle\(((?:XV_u64\(\w+\))|\w+), ((?:XV_u64\(\w+\))|\w+), \(xv_u(?:32|64)\)\{([\d, ]+)\}\)')
 for p in e.iterdir():
     t = DEUX.sub(r'__builtin_shufflevector(\1, \2, \3)', p.read_text())

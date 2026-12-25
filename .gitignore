@@ -6,3 +6,4 @@ generated/
 *.elf
 *.self
 *.nro
+__pycache__/

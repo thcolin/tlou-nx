@@ -1,8 +1,33 @@
+diff --git a/pkg/emitter/asm_emitter.go b/pkg/emitter/asm_emitter.go
+index a7de9d9..7772687 100644
+--- a/pkg/emitter/asm_emitter.go
++++ b/pkg/emitter/asm_emitter.go
+@@ -16,6 +16,10 @@ import (
+ 	"ps4-recomp/pkg/lifter"
+ )
+ 
++// PS4RECOMP_NOTE_FN=<hex address>,...: the functions whose calls ps4_mem_note_entry records (the
++// game's heap allocators, to know where each heap lands and who fills the GPU rings).
++var noteFn = strings.Split(os.Getenv("PS4RECOMP_NOTE_FN"), ",")
++
+ type GuestModule struct {
+ 	FileName       string
+ 	Aliases        []string
+@@ -467,6 +471,9 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
+ 		w.WriteString(":\n")
+ 		w.WriteString(lifter.FunctionPrologue)
+ 		w.WriteByte('\n')
++		if slices.Contains(noteFn, hexAddr) {
++			w.WriteString("    bl _ps4_mem_note_entry\n")
++		}
+ 
+ 		for bi, blockAddr := range fn.BlockOrder {
+ 			block := fn.Blocks[blockAddr]
 diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
-index 1935cd7..90ad004 100644
+index 1935cd7..9be5643 100644
 --- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
 +++ b/pkg/runtime/kernel/memory/ps4_direct_mem.c
-@@ -6,6 +6,7 @@
+@@ -6,10 +6,12 @@
  #include <string.h>
  #include <pthread.h>
  #include <errno.h>
@@ -10,7 +35,12 @@ index 1935cd7..90ad004 100644
  #include <sys/mman.h>
  #if defined(__APPLE__)
  #include <mach/mach.h>
-@@ -204,6 +205,177 @@ static bool guest_read(const GuestContext *proc, uint64_t addr, void *out, size_
+ #include <mach/mach_vm.h>
++#include <stdatomic.h>
+ #endif
+ 
+ typedef struct DirectMemBlock {
+@@ -204,6 +206,476 @@ static bool guest_read(const GuestContext *proc, uint64_t addr, void *out, size_
      return true;
  }
  
@@ -21,6 +51,105 @@ index 1935cd7..90ad004 100644
 +#define FLEXIBLE_ONION 0x1200000000ULL
 +#define FLEXIBLE_ONION_SIZE (320ULL << 20)
 +static const GuestContext *g_start_task_proc;
++
++
++// Heaps of The Last of Us Remastered 1.11. The three linear allocators (CPU, GPU, flexible) hand out
++// every heap of the memory map at 0x14A58C0; the calls to their Allocate are recorded on entry.
++#define HEAP_IMAGE_END 0x1B60000ULL // end of the executable's data
++typedef struct { uint64_t addr, size, from; int area, id; } HeapNote;
++static HeapNote g_heaps[1024];
++static _Atomic int g_heap_count;
++
++__asm__(".text\n.p2align 2\n.globl _ps4_mem_note_entry\n"
++        "_ps4_mem_note_entry:\nstp x29, x30, [sp, #-16]!\nsub sp, sp, #672\n"
++        "stp x0, x1, [sp, #0]\nstp x2, x3, [sp, #16]\nstp x4, x5, [sp, #32]\n"
++        "stp x6, x7, [sp, #48]\nstp x8, x9, [sp, #64]\nstp x10, x11, [sp, #80]\n"
++        "stp x12, x13, [sp, #96]\nstp x14, x15, [sp, #112]\nstp x16, x17, [sp, #128]\n"
++        "str x18, [sp, #144]\nstp q0, q1, [sp, #160]\nstp q2, q3, [sp, #192]\n"
++        "stp q4, q5, [sp, #224]\nstp q6, q7, [sp, #256]\nstp q8, q9, [sp, #288]\n"
++        "stp q10, q11, [sp, #320]\nstp q12, q13, [sp, #352]\nstp q14, q15, [sp, #384]\n"
++        "stp q16, q17, [sp, #416]\nstp q18, q19, [sp, #448]\nstp q20, q21, [sp, #480]\n"
++        "stp q22, q23, [sp, #512]\nstp q24, q25, [sp, #544]\nstp q26, q27, [sp, #576]\n"
++        "stp q28, q29, [sp, #608]\nstp q30, q31, [sp, #640]\nmov x0, x28\n"
++        "mov x1, x24\nmov w2, w23\nmov w3, w22\n"
++        "ldr x4, [x28, x26]\nmov x5, x25\nbl _ps4_mem_note\nldp x0, x1, [sp, #0]\n"
++        "ldp x2, x3, [sp, #16]\nldp x4, x5, [sp, #32]\nldp x6, x7, [sp, #48]\n"
++        "ldp x8, x9, [sp, #64]\nldp x10, x11, [sp, #80]\nldp x12, x13, [sp, #96]\n"
++        "ldp x14, x15, [sp, #112]\nldp x16, x17, [sp, #128]\nldr x18, [sp, #144]\n"
++        "ldp q0, q1, [sp, #160]\nldp q2, q3, [sp, #192]\nldp q4, q5, [sp, #224]\n"
++        "ldp q6, q7, [sp, #256]\nldp q8, q9, [sp, #288]\nldp q10, q11, [sp, #320]\n"
++        "ldp q12, q13, [sp, #352]\nldp q14, q15, [sp, #384]\nldp q16, q17, [sp, #416]\n"
++        "ldp q18, q19, [sp, #448]\nldp q20, q21, [sp, #480]\nldp q22, q23, [sp, #512]\n"
++        "ldp q24, q25, [sp, #544]\nldp q26, q27, [sp, #576]\nldp q28, q29, [sp, #608]\n"
++        "ldp q30, q31, [sp, #640]\nadd sp, sp, #672\nldp x29, x30, [sp], #16\n"
++        "ret\n");
++
++// Allocations of the rings, summed by call stack.
++#define RING_SITES 2048
++static struct { _Atomic uint64_t key; uint64_t stack[4], self; _Atomic uint64_t count, bytes; _Atomic uint32_t biggest; } g_sites[RING_SITES];
++
++static void ring_note(const uint8_t *mem, uint64_t self, uint32_t size, uint64_t rbp) {
++    if (size < (64 << 10)) return;
++    uint64_t stack[4] = {0}, key = self;
++    for (int i = 0; i < 4 && rbp > 0x10000 && rbp < (1ULL << 39) && !(rbp & 7); i++) {
++        memcpy(&stack[i], mem + rbp + 8, 8);
++        memcpy(&rbp, mem + rbp, 8);
++        key = (key ^ stack[i]) * 0x9E3779B97F4A7C15ULL;
++    }
++    for (unsigned n = 0, i = key % RING_SITES; n < RING_SITES; n++, i = (i + 1) % RING_SITES) {
++        uint64_t seen = 0;
++        if (atomic_compare_exchange_strong(&g_sites[i].key, &seen, key)) {
++            memcpy(g_sites[i].stack, stack, sizeof(stack));
++            g_sites[i].self = self;
++        } else if (seen != key) {
++            continue;
++        }
++        atomic_fetch_add(&g_sites[i].count, 1);
++        atomic_fetch_add(&g_sites[i].bytes, size);
++        if (size > atomic_load(&g_sites[i].biggest)) atomic_store(&g_sites[i].biggest, size);
++        return;
++    }
++}
++
++__attribute__((used)) void ps4_mem_note(const uint8_t *mem, uint64_t self, uint32_t size, uint32_t align, uint64_t from, uint64_t rbp) {
++    // GetSize(id) and Allocate(id) of the memory map: the entry the next allocation is for
++    static _Thread_local int last_id;
++    if (self < 0x9c) {
++        last_id = (int)self;
++        return;
++    }
++    if (self == 0x1563300 || self == 0x1563780 || self == 0x1563c00) {
++        ring_note(mem, self, size, rbp);
++        return;
++    }
++    if (self != 0x1559970 && self != 0x1559a70 && self != 0x1559b70) return;
++    uint64_t cur;
++    memcpy(&cur, mem + self + 0x50, 8);
++    const int i = atomic_fetch_add(&g_heap_count, 1);
++    if (i >= 1024 || !align) return;
++    g_heaps[i].addr = (cur + align - 1) & ~(uint64_t)(align - 1);
++    g_heaps[i].size = size;
++    g_heaps[i].from = from;
++    g_heaps[i].id = last_id;
++    g_heaps[i].area = self == 0x1559970 ? 5 : self == 0x1559a70 ? 6 : 7;
++}
++
++// PS4_POKE=<file>: lines "<address> <old u32> <new u32>" (hex), written to the guest image before the
++// game starts. Nothing is written unless every old value matches.
++static void guest_poke(const GuestContext *proc) {
++    const char *path = getenv("PS4_POKE");
++    FILE *f = path && *path ? fopen(path, "r") : NULL;
++    if (!f) return;
++    uint32_t a[512][3];
++    int n = 0, bad = 0;
++    while (n < 512 && fscanf(f, "%x %x %x", &a[n][0], &a[n][1], &a[n][2]) == 3) n++;
++    if (!feof(f)) bad = 1;
++    fclose(f);
++    for (int i = 0; i < n; i++) bad |= memcmp(proc->mem_base + a[i][0], &a[i][1], 4) != 0;
++    for (int i = 0; i < n && !bad; i++) memcpy(proc->mem_base + a[i][0], &a[i][2], 4);
++    fprintf(stderr, "[poke] %d values %s\n", n, bad ? "REFUSED" : "written");
++    if (bad) _exit(3);
++}
 +
 +static bool mem_sample_nonzero(const uint8_t *p, size_t n) {
 +    const uint64_t *w = (const uint64_t *)p;
@@ -53,6 +182,179 @@ index 1935cd7..90ad004 100644
 +    }
 +}
 +
++
++static const uint8_t *mem_sample_host(const GuestContext *proc, uint64_t addr) {
++    uint64_t s, e, phys;
++    return dm_lookup(addr, &s, &e, &phys) ? g_phys_base + phys + (addr - s) : proc->mem_base + addr;
++}
++
++// What is live at a given moment, looked at every millisecond: 1 MiB blocks taken in the two ring heaps,
++// and bytes written in the four parts (draw, constants, compute x 2) of the six command buffers.
++static uint32_t g_live_blocks[2], g_cmd_used[6][4];
++static uint32_t g_live_hist[2][1024];
++
++static void *live_thread(void *arg) {
++    const uint8_t *mem = ((const GuestContext *)arg)->mem_base;
++    static const uint32_t heaps[2] = {0x1559e80, 0x155e200}, parts[4] = {0x00, 0x18, 0x40, 0x58};
++    for (;; usleep(1000)) {
++        for (int h = 0; h < 2; h++) {
++            uint64_t count, bits, used = 0;
++            memcpy(&count, mem + heaps[h] + 0x30, 8);
++            for (uint64_t i = 0; i < count && i < 4096; i += 64) {
++                memcpy(&bits, mem + heaps[h] + 0x40 + i / 8, 8);
++                used += (uint64_t)__builtin_popcountll(bits);
++            }
++            if (used > g_live_blocks[h]) g_live_blocks[h] = (uint32_t)used;
++            if (used) g_live_hist[h][used < 1023 ? used : 1023]++;
++        }
++        for (int c = 0; c < 6; c++) {
++            for (int k = 0; k < 4; k++) {
++                uint64_t v[3]; // begin, write position, end
++                memcpy(v, mem + 0x1a38e80 + c * 0x80 + parts[k], 24);
++                if (v[0] && v[1] > v[0] && v[1] <= v[2] && v[1] - v[0] > g_cmd_used[c][k]) g_cmd_used[c][k] = (uint32_t)(v[1] - v[0]);
++            }
++        }
++    }
++    return NULL;
++}
++
++static void mem_sample_live(const GuestContext *proc, unsigned t) {
++    uint64_t v[2][3];
++    uint32_t loading[4];
++    memcpy(v[0], proc->mem_base + 0x19b3a00 + 0x58, 24);
++    memcpy(v[1], proc->mem_base + 0x19b8770 + 0x58, 24);
++    memcpy(loading, proc->mem_base + 0x1754c10 + 0xf4, 16);
++    uint64_t now;
++    memcpy(&now, proc->mem_base + 0x1754c10 + 0x38, 8);
++    fprintf(stderr, "[live] t=%u rings=%u,%u MiB texture=%llu,%llu,%llu level=%llu,%llu,%llu loading=%llu peak=%u,%u,%u,%u\n", t,
++            g_live_blocks[0], g_live_blocks[1], v[0][0], v[0][1], v[0][2], v[1][0], v[1][1], v[1][2], now, loading[0],
++            loading[1], loading[2], loading[3]);
++    for (int h = 0; h < 2; h++) {
++        uint64_t total = 0, sum = 0;
++        for (int i = 0; i < 1024; i++) total += g_live_hist[h][i];
++        fprintf(stderr, "[live] t=%u ring heap %d, MiB in use:", t, h);
++        for (int i = 0, q = 0; i < 1024 && q < 4; i++) {
++            static const double at[4] = {0.5, 0.95, 0.999, 1.0};
++            for (sum += g_live_hist[h][i]; q < 4 && sum >= at[q] * total && total; q++) fprintf(stderr, " p%g=%d", at[q] * 100, i);
++        }
++        fprintf(stderr, "\n");
++    }
++    // Linear heaps: peak kept by the arena (+0x70), for the GPU ones that hold nothing the CPU sees
++    static const struct { const char *name; int context; } linear[] = {{"RENDER_TARGET 132", 13}, {"RENDER_BUFFER", 15}, {"RENDER_TARGET 133", 17}};
++    for (int i = 0; i < 3; i++) {
++        uint64_t object = 0, peak = 0;
++        memcpy(&object, proc->mem_base + 0x1ae6150 + 8 * linear[i].context, 8);
++        if (object && object < HEAP_IMAGE_END) memcpy(&peak, proc->mem_base + object + 0x70, 8);
++        fprintf(stderr, "[live] t=%u %s peak=%llu KiB\n", t, linear[i].name, peak >> 10);
++    }
++    for (int c = 0; c < 6; c++)
++        fprintf(stderr, "[live] t=%u command buffer %d: %u %u %u %u KiB\n", t, c, g_cmd_used[c][0] >> 10, g_cmd_used[c][1] >> 10,
++                g_cmd_used[c][2] >> 10, g_cmd_used[c][3] >> 10);
++}
++
++// One line per heap: touched, non-zero (16 KiB pages), non-zero 2 MiB chunks, end of the last non-zero page.
++static void mem_sample_heaps(const GuestContext *proc, unsigned t) {
++    const uint64_t page = vm_page_size;
++    int n = atomic_load(&g_heap_count);
++    for (int i = 0; i < n && i < 1024; i++) {
++        const HeapNote h = g_heaps[i];
++        if (h.size < (1 << 20)) continue;
++        const uint64_t start = h.addr & ~(page - 1), end = (h.addr + h.size + page - 1) & ~(page - 1);
++        uint64_t touched = 0, nonzero = 0, chunks = 0, top = 0, last = ~0ULL;
++        for (uint64_t p = start; p < end; p += page) {
++            const uint8_t *host = mem_sample_host(proc, p);
++            int disp = 0;
++            mach_vm_size_t one = 1;
++            if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)(uintptr_t)host, page,
++                                         (mach_vm_address_t)(uintptr_t)&disp, &one) != KERN_SUCCESS ||
++                !(disp & (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_PAGED_OUT)))
++                continue;
++            touched++;
++            if (!mem_sample_nonzero(host, page)) continue;
++            nonzero++;
++            top = p + page - start;
++            if (p >> 21 != last) chunks++;
++            last = p >> 21;
++        }
++        fprintf(stderr, "[heap] t=%u id=%d area=%d addr=%llx size=%llu from=%llx touched=%llu nonzero=%llu nonzero2m=%llu top=%llu KiB\n",
++                t, h.id, h.area, h.addr, h.size >> 10, h.from, touched * page >> 10, nonzero * page >> 10, chunks << 11, top >> 10);
++    }
++    for (int i = 0; i < RING_SITES; i++) {
++        if (!atomic_load(&g_sites[i].key)) continue;
++        fprintf(stderr, "[ring] t=%u ring=%llx count=%llu kib=%llu biggest=%u stack=%llx,%llx,%llx,%llx\n", t, g_sites[i].self,
++                g_sites[i].count, g_sites[i].bytes >> 10, g_sites[i].biggest, g_sites[i].stack[0], g_sites[i].stack[1],
++                g_sites[i].stack[2], g_sites[i].stack[3]);
++    }
++    // Peaks the game keeps itself: tagged heap allocators, maximum (+0x408) and peak (+0x410) in bytes
++    static const struct { const char *name; uint32_t at; } tagged[] = {
++        {"SINGLE_GAME_FRAME", 0}, {"DOUBLE_GAME_FRAME", 0x1562a00}, {"SINGLE_RENDER_FRAME", 0x1562e80},
++        {"GAME_TO_GPU_RING", 0x1563300}, {"RENDER_TO_GPU_RING", 0x1563780}, {"RESOURCES_TO_GPU_RING", 0x1563c00}};
++    for (unsigned i = 1; i < sizeof(tagged) / sizeof(*tagged); i++) {
++        uint64_t v[2];
++        memcpy(v, proc->mem_base + tagged[i].at + 0x408, 16);
++        fprintf(stderr, "[tagged] t=%u %s max=%llu peak=%llu KiB\n", t, tagged[i].name, v[0] >> 10, v[1] >> 10);
++    }
++}
++
++// PS4_MEM_RECLAIM=1: after each sample, gives macOS back (MADV_FREE_REUSABLE) every touched 2 MiB
++// chunk that holds only zeros, then counts the ones the game writes to again.
++#define RECLAIM_MAX 4096
++static struct { uint8_t held, pinned, refills; } g_chunks[RECLAIM_MAX];
++
++// Whether a chunk has pages in memory, and pages written to since they were given back.
++static bool chunk_state(const uint8_t *base, bool *touched, bool *dirty) {
++    int disp[MEM_SAMPLE_CHUNK / 4096];
++    mach_vm_size_t count = MEM_SAMPLE_CHUNK / vm_page_size;
++    *touched = *dirty = false;
++    if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)(uintptr_t)base, MEM_SAMPLE_CHUNK,
++                                 (mach_vm_address_t)(uintptr_t)disp, &count) != KERN_SUCCESS)
++        return false;
++    for (mach_vm_size_t i = 0; i < count; i++) {
++        *touched |= (disp[i] & (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_PAGED_OUT)) != 0;
++        *dirty |= (disp[i] & (VM_PAGE_QUERY_PAGE_DIRTY | VM_PAGE_QUERY_PAGE_PAGED_OUT)) != 0;
++    }
++    return true;
++}
++
++static void reclaim_step(const GuestContext *proc, unsigned t) {
++    const size_t direct = get_total_direct_mem_size() / MEM_SAMPLE_CHUNK, flex = FLEXIBLE_ONION_SIZE / MEM_SAMPLE_CHUNK;
++    uint64_t backed = 0, held = 0, pinned = 0, given = 0, data = 0, zeros = 0, again = 0;
++    static uint64_t peak;
++    for (size_t c = 0; c < direct + flex && c < RECLAIM_MAX; c++) {
++        uint8_t *base = c < direct ? g_phys_base + c * MEM_SAMPLE_CHUNK
++                                   : proc->mem_base + FLEXIBLE_ONION + (c - direct) * MEM_SAMPLE_CHUNK;
++        bool touched, dirty;
++        if (!chunk_state(base, &touched, &dirty) || !touched) continue;
++        const bool nonzero = mem_sample_nonzero(base, MEM_SAMPLE_CHUNK);
++        bool filled = nonzero;
++        if (g_chunks[c].held && (nonzero || (dirty && !g_chunks[c].pinned))) {
++            g_chunks[c].held = 0;
++            *(nonzero ? &data : &zeros) += 1;
++            if (g_chunks[c].refills < 255) g_chunks[c].refills++;
++            if (g_chunks[c].refills > 1) again++;
++            filled = true; // it held memory for part of the period, even if it is given back below
++        }
++        if (!nonzero && madvise(base, MEM_SAMPLE_CHUNK, MADV_FREE_REUSABLE) == 0) {
++            // written between the check and the call: make the pages dirty again, nothing is lost
++            if (mem_sample_nonzero(base, MEM_SAMPLE_CHUNK)) {
++                for (uint64_t p = 0; p < MEM_SAMPLE_CHUNK; p += vm_page_size) __atomic_fetch_or(base + p, 0, __ATOMIC_SEQ_CST);
++                g_chunks[c].held = 0;
++                filled = true;
++            } else {
++                if (!g_chunks[c].held) given++;
++                g_chunks[c].held = 1;
++                // Pages wired by a Metal buffer stay marked as written: only their contents tell
++                if (chunk_state(base, &touched, &dirty)) g_chunks[c].pinned = dirty;
++            }
++        }
++        if (filled) backed++; else held++;
++        if (!filled && g_chunks[c].pinned) pinned++;
++    }
++    if (backed > peak) peak = backed;
++    fprintf(stderr, "[reclaim] t=%u backed=%llu peak=%llu held=%llu (wired by Metal %llu) given=%llu refilled=%llu (zeros only %llu) again=%llu MiB\n",
++            t, backed << 1, peak << 1, held << 1, pinned << 1, given << 1, (data + zeros) << 1, zeros << 1, again << 1);
++}
++
 +static void *mem_sample_thread(void *arg) {
 +    const unsigned period = (unsigned)(uintptr_t)arg;
 +    for (unsigned n = 0;; n++) {
@@ -83,6 +385,13 @@ index 1935cd7..90ad004 100644
 +            mem_sample_range(proc->mem_base + FLEXIBLE_ONION, FLEXIBLE_ONION_SIZE, v);
 +            fprintf(stderr, "[mem-sample] t=%u flexible size=%llu touched=%llu nonzero=%llu touched2m=%llu nonzero2m=%llu MiB\n",
 +                    (n + 1) * period, FLEXIBLE_ONION_SIZE >> 20, v[0] >> 20, v[1] >> 20, v[2] >> 20, v[3] >> 20);
++        }
++        if (proc && proc->mem_base) {
++            pthread_t live;
++            if (n == 0 && pthread_create(&live, NULL, live_thread, (void *)(uintptr_t)proc) == 0) pthread_detach(live);
++            if (n % 6 == 5) mem_sample_heaps(proc, (n + 1) * period);
++            if (n % 6 == 5) mem_sample_live(proc, (n + 1) * period);
++            if (getenv("PS4_MEM_RECLAIM")) reclaim_step(proc, (n + 1) * period);
 +        }
 +        fprintf(stderr, "[mem-sample] t=%u TOTAL size=%llu touched=%llu nonzero=%llu touched2m=%llu nonzero2m=%llu MiB\n",
 +                (n + 1) * period, sum[0] >> 20, sum[1] >> 20, sum[2] >> 20, sum[3] >> 20, sum[4] >> 20);
@@ -117,6 +426,25 @@ index 1935cd7..90ad004 100644
 +    const bool known = proc && proc->mem_base && memcmp(proc->mem_base + GIVE_ALL_CHAPTERS_NAME, label, sizeof(label)) == 0;
 +    if (known) proc->mem_base[GIVE_ALL_CHAPTERS_FLAG] = 1;
 +    fprintf(stderr, "[start-task] all chapters: %s\n", known ? "on" : "unknown executable");
++}
++
++// PS4_FORCE_BYTES=<address>=<value>,... (hex): guest bytes kept at a value while the game runs, such
++// as the game's own debug options (0x15F5181 "Invincible Player", 0x15F5149 "Infinite Ammo").
++static void force_bytes(void) {
++    const char *p = getenv("PS4_FORCE_BYTES");
++    const GuestContext *proc = g_start_task_proc;
++    while (p && *p && proc && proc->mem_base) {
++        char *e;
++        const uint64_t at = strtoull(p, &e, 16);
++        if (*e != '=' || at >= HEAP_IMAGE_END) return;
++        const uint8_t v = (uint8_t)strtoul(e + 1, &e, 16);
++        if (proc->mem_base[at] != v) {
++            static unsigned writes;
++            proc->mem_base[at] = v;
++            if (++writes <= 64 || writes % 256 == 0) fprintf(stderr, "[force] 0x%llx = %u (%u)\n", (unsigned long long)at, v, writes);
++        }
++        p = *e == ',' ? e + 1 : NULL;
++    }
 +}
 +
 +static bool start_task_apply(const char *name) {
@@ -165,6 +493,7 @@ index 1935cd7..90ad004 100644
 +        if (!f) continue;
 +        const int got = fscanf(f, "%127s", name);
 +        fclose(f);
++        if (last[0]) force_bytes();
 +        if (got != 1 || strcmp(name, last) == 0) continue;
 +        start_task_apply(name);
 +        strcpy(last, name);
@@ -188,13 +517,14 @@ index 1935cd7..90ad004 100644
  void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
      const GuestContext *proc = ctx ? (ctx->process_ctx ? ctx->process_ctx : ctx) : NULL;
      uint64_t pp_size = 0, sdk = 0, mp_addr = 0, mp_size = 0, flex_ptr = 0, flex = 0, ext1_ptr = 0, ext2_ptr = 0;
-@@ -254,6 +426,11 @@ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
+@@ -254,6 +726,12 @@ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
      g_direct_size = total;
      g_direct_configured = true;
      pthread_mutex_unlock(&g_direct_mutex);
 +#if defined(__APPLE__)
 +    dm_phys_init();
 +    g_start_task_proc = proc;
++    if (proc && proc->mem_base) guest_poke(proc);
 +    mem_sample_start();
 +#endif
  }

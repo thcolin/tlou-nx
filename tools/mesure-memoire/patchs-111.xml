@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Last of Us Remastered 1.11 : les six tampons de commandes de chaque image passent chacun de 24 à 2,75 Mio.
+     Le plus écrit en 47 minutes, six niveaux et le prologue : 400 Kio sur 8 Mio, 184 Kio sur 4 Mio. -->
+<Patch>
+  <TitleID><ID>CUSA00556</ID></TitleID>
+  <Metadata Name="Tampons de commandes" AppVer="01.11" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes32" Address="0x00f3aac6" Value="0x00200000"/>
+      <Line Type="bytes32" Address="0x00f3aacb" Value="0x000c0000"/>
+      <Line Type="bytes32" Address="0x00f3aae3" Value="0x00200000"/>
+      <Line Type="bytes32" Address="0x00f3aae8" Value="0x000c0000"/>
+      <Line Type="bytes32" Address="0x00f3aaf9" Value="0x00200000"/>
+      <Line Type="bytes32" Address="0x00f3aafe" Value="0x000c0000"/>
+      <Line Type="bytes32" Address="0x00f3ab0f" Value="0x00200000"/>
+      <Line Type="bytes32" Address="0x00f3ab14" Value="0x000c0000"/>
+      <Line Type="bytes32" Address="0x00f3ab25" Value="0x00200000"/>
+      <Line Type="bytes32" Address="0x00f3ab2a" Value="0x000c0000"/>
+      <Line Type="bytes32" Address="0x00f3ab3b" Value="0x00200000"/>
+      <Line Type="bytes32" Address="0x00f3ab40" Value="0x000c0000"/>
+    </PatchList>
+  </Metadata>
+  <!-- Pour les mesures seulement : l'option de mise au point « Invincible Player » du jeu, remise à
+       zéro à chaque image, est lue comme active partout où le jeu la teste. -->
+  <Metadata Name="Joueur invincible" AppVer="01.11" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x004c9894" Value="ff"/>
+      <Line Type="bytes" Address="0x00814017" Value="ff"/>
+      <Line Type="bytes" Address="0x008c1953" Value="ff"/>
+      <Line Type="bytes" Address="0x008c19cd" Value="ff"/>
+      <Line Type="bytes" Address="0x008c1a78" Value="ff"/>
+      <Line Type="bytes" Address="0x008c278e" Value="ff"/>
+      <Line Type="bytes" Address="0x008c2808" Value="ff"/>
+      <Line Type="bytes" Address="0x008c2894" Value="ff"/>
+      <Line Type="bytes" Address="0x009404be" Value="ff"/>
+      <Line Type="bytes" Address="0x00a0a62d" Value="ff"/>
+      <Line Type="bytes" Address="0x008dbd52" Value="ff"/>
+      <Line Type="bytes" Address="0x008dbdb8" Value="ff"/>
+      <Line Type="bytes" Address="0x0097aebc" Value="ff"/>
+      <Line Type="bytes" Address="0x0096dacc" Value="b00190"/>
+    </PatchList>
+  </Metadata>
+</Patch>

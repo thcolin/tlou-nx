@@ -4,7 +4,12 @@
 #include <stdlib.h>
 #include "x64ctx.h"
 // L'horloge est lue, pour son coût, mais la valeur est fixe : les captures doivent se rejouer à l'identique.
-static inline uint64_t x64_tsc(void) { uint64_t t; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t)); return (t & 0) + 0x4000000000ull; }
+#ifdef __SWITCH__ // Horizon interdit cntvct_el0 aux programmes
+#define COMPTEUR "cntpct_el0"
+#else
+#define COMPTEUR "cntvct_el0"
+#endif
+static inline uint64_t x64_tsc(void) { uint64_t t; __asm__ volatile("mrs %0, " COMPTEUR : "=r"(t)); return (t & 0) + 0x4000000000ull; }
 static inline float xv_demi(uint16_t h) { float r; __asm__("fcvt %s0, %h1" : "=w"(r) : "w"(h)); return r; }
 // dpps en trois instructions : produit, puis deux additions par paires, dans l'ordre d'x86
 static inline xv_f32 xv_dp4(xv_u32 a, xv_u32 b, int garde, int voies) {

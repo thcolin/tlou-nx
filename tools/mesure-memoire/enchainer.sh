@@ -25,8 +25,9 @@ for niveau in "$@"; do
   pad "shot"; sleep 8
   kill -0 "$pid" 2>/dev/null || { echo "le jeu s'est arrêté dans $niveau"; exit 1; }
   echo "== $niveau"; grep mem-sample "$out/jeu.log" | tail -4
-  pad "p 8 100" "w 2000"
+  # Croix relance la partie si le personnage est mort pendant la marche
+  pad "$X" "w 9000" "p 8 100" "w 2000"
   for i in 1 2 3 4 5 6 7; do pad "$BAS" "w 400"; done
   pad "shot" "$X" "w 2000" "$GAUCHE" "w 500" "$X"
-  sleep 40
+  sleep 50
 done

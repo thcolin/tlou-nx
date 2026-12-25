@@ -31,10 +31,10 @@ Relevé par échantillonnage, `sample` à 15 ms, boucles d'attente exclues, sans
 | Entrée de l'université | 9 ms |
 | Boston, zone de quarantaine, avec passants | 26 ms |
 
-- Rapport estimé entre un cœur M5 Pro et un Cortex-A57 à 1785 MHz : 10 à 15. Scores Geekbench 6 : environ [4250](https://www.cpu-monkey.com/en/cpu-apple_m5_pro_15_cpu_16_gpu) contre [306](https://browser.geekbench.com/android_devices/803). Rapport non mesuré sur la console.
-- Sur Switch : 90 à 130 ms par image à l'université, 260 à 390 ms à Boston.
-- Disponible à 30 fps : 100 ms sur trois cœurs, 133 ms sur quatre, rendu compris.
+- Disponible à 30 fps sur la Switch : 100 ms sur trois cœurs, 133 ms sur quatre, rendu compris.
+- La conversion depuis le Mac par les scores Geekbench 6 donne 260 à 390 ms à Boston. Elle est écartée : le jeu vise 60 fps sur six cœurs de PS4, soit 100 ms par image au plus. Le relevé du Mac contient donc un surcoût propre à `PS4Recomp`.
+- Conversion depuis la PS4 et les temps relevés par `OlympusPort` : `docs/plan-portage.md`.
 
 ## Conclusion
 
-Le seuil fixé dans `docs/faisabilite.md`, nettement sous 2,5 Go, n'est pas tenu. Dans une zone peuplée, le code du jeu seul demande 2 à 4 fois le temps disponible à 30 fps. Recommandation : ne pas lancer de portage.
+Le seuil fixé dans `docs/faisabilite.md`, nettement sous 2,5 Go, n'est pas tenu en l'état. Le portage dépend de deux points encore non mesurés : la vitesse du code traduit sur la console et la mémoire récupérable. Suite dans `docs/plan-portage.md`.

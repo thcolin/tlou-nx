@@ -84,14 +84,34 @@ uint64_t pf_memoire(const uint64_t *pages, uint32_t n) {
     const uint64_t bas = pages[0] & ~(BLOC - 1), haut = (pages[n - 1] + CAPTURE_PAGE + BLOC - 1) & ~(BLOC - 1);
     uint32_t blocs = 0;
     for (uint32_t i = 0; i < n; i++) if (!i || pages[i] / BLOC != pages[i - 1] / BLOC) blocs++;
-    virtmemLock();
-    void *v = virtmemFindCodeMemory(haut - bas + 2 * BLOC, 0x10000);
-    if (v && !virtmemAddReservation(v, haut - bas + 2 * BLOC)) v = NULL;
-    virtmemUnlock();
-    snprintf(l, sizeof l, "adresses 0x%lx a 0x%lx, %u blocs de 2 Mio, place %p", bas, haut, blocs, v);
+    u64 region = 0, taille_region = 0, tas = 0, taille_tas = 0, alias = 0, taille_alias = 0;
+    svcGetInfo(&region, InfoType_AslrRegionAddress, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&taille_region, InfoType_AslrRegionSize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&tas, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&taille_tas, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&alias, InfoType_AliasRegionAddress, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&taille_alias, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0);
+    snprintf(l, sizeof l, "espace d'adresses 0x%lx + 0x%lx, tas 0x%lx + 0x%lx, alias 0x%lx + 0x%lx", region, taille_region, tas, taille_tas, alias, taille_alias);
     pf_note(l);
-    if (!v) return 0;
-    const uint64_t debut = ((uint64_t)v + BLOC - 1) & ~(BLOC - 1);
+    // Seuls les blocs utilises doivent tomber sur des adresses libres : le reste de l'etendue peut etre occupe.
+    uint64_t debut = 0;
+    const uint64_t premier = (region + BLOC - 1) & ~(BLOC - 1);
+    for (uint64_t d = premier; !debut && d + (haut - bas) <= region + taille_region; d += 32 * BLOC) {
+        int libre = 1;
+        for (uint32_t i = 0; i < n && libre; ) {
+            const uint64_t x = d + (pages[i] & ~(BLOC - 1)) - bas;
+            MemoryInfo mi;
+            u32 pi;
+            if ((x < tas + taille_tas && x + BLOC > tas) || (x < alias + taille_alias && x + BLOC > alias) ||
+                R_FAILED(svcQueryMemory(&mi, &pi, x)) || mi.type != MemType_Unmapped || mi.addr + mi.size < x + BLOC) { libre = 0; break; }
+            const uint64_t fin = pages[i] / BLOC;
+            while (i < n && pages[i] / BLOC == fin) i++;
+        }
+        if (libre) debut = d;
+    }
+    snprintf(l, sizeof l, "adresses 0x%lx a 0x%lx, %u blocs de 2 Mio, place 0x%lx", bas, haut, blocs, debut);
+    pf_note(l);
+    if (!debut) { pf_note(taille_region < haut - bas ? "espace d'adresses trop petit : lancer le menu homebrew par-dessus un autre jeu" : "aucune place : relancer le programme"); return 0; }
     reserve = blocs <= 4096 ? memalign(BLOC, blocs * BLOC) : NULL;
     if (!reserve) { pf_note("memoire insuffisante : lancer le menu homebrew par-dessus un jeu (R au lancement)"); return 0; }
     memset(reserve, 0, blocs * BLOC);

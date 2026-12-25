@@ -30,3 +30,17 @@ Hypothèse : 30 ms de rendu et 8 ms de son par image, d'après `docs/plan-portag
 | Boston, en l'état | 150 ms | 20 |
 
 Le partage réel sera moins bon. Le rendu de The Last of Us n'a pas été mesuré sur la console : c'est l'étape 3.
+
+## Traduction améliorée, mesurée le 2026-12-26
+
+Même console, mêmes captures, mêmes horloges. Variante `neuf_lto`, en ms de jeu par image.
+
+| Scène | Avant | Après |
+|---|---|---|
+| Université | 49 | 35 |
+| Boston, avec passants | 111 | 65 |
+
+- Le gain vient surtout de correctifs dans `x64recomp` : registres de 256 bits, appels par registres, comparaisons et racines.
+- `neuf`, `neuf_lto`, `neuf_pgo` et `neuf_cpu` se tiennent à 3 % près : le PGO et le LTO n'apportent presque rien. `neuf_O3` est plus lent.
+- Les résultats de la console sont identiques à ceux du Mac sur les 1106 captures. 66 diffèrent de la première version, par des arrondis identiques à ceux de `PS4Recomp` ou des octets sans valeur.
+- Avec les 38 ms de rendu et de son supposés plus haut, Boston ferait 103 ms, soit 29 images par seconde au mieux sur trois cœurs.

@@ -1,5 +1,5 @@
 diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
-index 1935cd7..2e08c30 100644
+index 1935cd7..e480754 100644
 --- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
 +++ b/pkg/runtime/kernel/memory/ps4_direct_mem.c
 @@ -6,6 +6,7 @@
@@ -10,7 +10,7 @@ index 1935cd7..2e08c30 100644
  #include <sys/mman.h>
  #if defined(__APPLE__)
  #include <mach/mach.h>
-@@ -204,6 +205,82 @@ static bool guest_read(const GuestContext *proc, uint64_t addr, void *out, size_
+@@ -204,6 +205,152 @@ static bool guest_read(const GuestContext *proc, uint64_t addr, void *out, size_
      return true;
  }
  
@@ -79,21 +79,91 @@ index 1935cd7..2e08c30 100644
 +    return NULL;
 +}
 +
++// PS4_START_TASK=<file>: each time the file changes, leaves the "sub-chapter" flag of The Last of Us
++// Remastered's task graph on the named task only, so Story > Chapters starts there (method and
++// record layout from tlou-remastered-pc, runtime_start_task.c, GPL-2.0-or-later).
++#define TASK_RECORD_TAG 0x1f8c6762u
++#define TASK_FLAGS_AT 0x88
++#define TASK_CHAPTER_START 0x10
++
++static uint32_t task_sid32(const char *s) {
++    uint32_t crc = 0;
++    for (; *s; s++) {
++        crc ^= (uint32_t)(uint8_t)*s << 24;
++        for (int i = 0; i < 8; i++) crc = crc & 0x80000000u ? (crc << 1) ^ 0x04c11db7u : crc << 1;
++    }
++    return crc;
++}
++
++static bool start_task_apply(const char *name) {
++    static uint8_t *records[4096];
++    const uint32_t wanted = task_sid32(name);
++    const uint64_t page = vm_page_size;
++    int count = 0;
++    uint8_t *found = NULL;
++    const uint64_t size = get_total_direct_mem_size();
++    for (uint64_t off = 0; off < size; off += page) {
++        int disp = 0;
++        mach_vm_size_t one = 1;
++        uint8_t *base = g_phys_base + off;
++        if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)(uintptr_t)base, page,
++                                     (mach_vm_address_t)(uintptr_t)&disp, &one) != KERN_SUCCESS ||
++            !(disp & (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_PAGED_OUT)))
++            continue;
++        for (uint64_t i = 4; i < page; i += 8) {
++            uint32_t tag;
++            uint64_t ptr;
++            memcpy(&tag, base + i, 4);
++            if (tag != TASK_RECORD_TAG || count == 4096) continue;
++            uint8_t *rec = base + i + 4;
++            memcpy(&ptr, rec, 8);
++            if (!ptr || ptr >> 40) continue;
++            records[count++] = rec;
++            uint32_t id;
++            memcpy(&id, rec + 8, 4);
++            if (id == wanted) found = rec;
++        }
++    }
++    fprintf(stderr, "[start-task] %d records, %s %s\n", count, name, found ? "found" : "NOT found");
++    if (!found) return false;
++    for (int i = 0; i < count; i++) records[i][TASK_FLAGS_AT] &= (uint8_t)~TASK_CHAPTER_START;
++    found[TASK_FLAGS_AT] |= TASK_CHAPTER_START;
++    return true;
++}
++
++static void *start_task_thread(void *arg) {
++    const char *path = (const char *)arg;
++    char last[128] = "";
++    for (;; usleep(200000)) {
++        char name[128] = "";
++        FILE *f = fopen(path, "r");
++        if (!f) continue;
++        const int got = fscanf(f, "%127s", name);
++        fclose(f);
++        if (got != 1 || strcmp(name, last) == 0) continue;
++        start_task_apply(name);
++        strcpy(last, name);
++    }
++    return NULL;
++}
++
 +static void mem_sample_start(void) {
 +    const char *env = getenv("PS4_MEM_SAMPLE");
 +    const int period = env ? atoi(env) : 0;
 +    static bool started;
-+    if (period <= 0 || started || !g_phys_base) return;
++    if (started || !g_phys_base) return;
 +    started = true;
 +    pthread_t t;
-+    if (pthread_create(&t, NULL, mem_sample_thread, (void *)(uintptr_t)period) == 0) pthread_detach(t);
++    char *task = getenv("PS4_START_TASK");
++    if (task && pthread_create(&t, NULL, start_task_thread, task) == 0) pthread_detach(t);
++    if (period > 0 && pthread_create(&t, NULL, mem_sample_thread, (void *)(uintptr_t)period) == 0) pthread_detach(t);
 +}
 +#endif
 +
  void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
      const GuestContext *proc = ctx ? (ctx->process_ctx ? ctx->process_ctx : ctx) : NULL;
      uint64_t pp_size = 0, sdk = 0, mp_addr = 0, mp_size = 0, flex_ptr = 0, flex = 0, ext1_ptr = 0, ext2_ptr = 0;
-@@ -254,6 +331,10 @@ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
+@@ -254,6 +401,10 @@ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
      g_direct_size = total;
      g_direct_configured = true;
      pthread_mutex_unlock(&g_direct_mutex);

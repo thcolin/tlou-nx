@@ -1,5 +1,5 @@
 diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
-index 1935cd7..b6da3e2 100644
+index 1935cd7..90ad004 100644
 --- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
 +++ b/pkg/runtime/kernel/memory/ps4_direct_mem.c
 @@ -6,6 +6,7 @@
@@ -10,7 +10,7 @@ index 1935cd7..b6da3e2 100644
  #include <sys/mman.h>
  #if defined(__APPLE__)
  #include <mach/mach.h>
-@@ -204,6 +205,167 @@ static bool guest_read(const GuestContext *proc, uint64_t addr, void *out, size_
+@@ -204,6 +205,177 @@ static bool guest_read(const GuestContext *proc, uint64_t addr, void *out, size_
      return true;
  }
  
@@ -18,6 +18,9 @@ index 1935cd7..b6da3e2 100644
 +// PS4_MEM_SAMPLE=<seconds>: logs, for each allocated direct memory block, how much of it was ever
 +// touched and how much holds non-zero data, by host page and by 2 MiB chunk.
 +#define MEM_SAMPLE_CHUNK (2ULL << 20)
++#define FLEXIBLE_ONION 0x1200000000ULL
++#define FLEXIBLE_ONION_SIZE (320ULL << 20)
++static const GuestContext *g_start_task_proc;
 +
 +static bool mem_sample_nonzero(const uint8_t *p, size_t n) {
 +    const uint64_t *w = (const uint64_t *)p;
@@ -26,13 +29,13 @@ index 1935cd7..b6da3e2 100644
 +    return false;
 +}
 +
-+static void mem_sample_range(uint64_t phys, uint64_t size, uint64_t out[4]) {
++static void mem_sample_range(const uint8_t *start, uint64_t size, uint64_t out[4]) {
 +    const uint64_t page = vm_page_size;
 +    int disp[MEM_SAMPLE_CHUNK / 4096];
 +    memset(out, 0, 4 * sizeof(*out));
 +    for (uint64_t off = 0; off < size; off += MEM_SAMPLE_CHUNK) {
 +        const uint64_t len = size - off < MEM_SAMPLE_CHUNK ? size - off : MEM_SAMPLE_CHUNK;
-+        const uint8_t *base = g_phys_base + phys + off;
++        const uint8_t *base = start + off;
 +        mach_vm_size_t count = len / page;
 +        if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)(uintptr_t)base, len,
 +                                     (mach_vm_address_t)(uintptr_t)disp, &count) != KERN_SUCCESS)
@@ -67,11 +70,19 @@ index 1935cd7..b6da3e2 100644
 +        uint64_t sum[5] = {0};
 +        for (int i = 0; i < count; i++) {
 +            uint64_t v[4];
-+            mem_sample_range(blocks[i].phys, blocks[i].size, v);
++            mem_sample_range(g_phys_base + blocks[i].phys, blocks[i].size, v);
 +            fprintf(stderr, "[mem-sample] t=%u type=%d size=%llu touched=%llu nonzero=%llu touched2m=%llu nonzero2m=%llu MiB\n",
 +                    (n + 1) * period, blocks[i].type, blocks[i].size >> 20, v[0] >> 20, v[1] >> 20, v[2] >> 20, v[3] >> 20);
 +            sum[0] += blocks[i].size;
 +            for (int k = 0; k < 4; k++) sum[k + 1] += v[k];
++        }
++        // The Last of Us Remastered's "Game Flexible Onion", mapped at a fixed address
++        const GuestContext *proc = g_start_task_proc;
++        if (proc && proc->mem_base && proc->mem_size >= FLEXIBLE_ONION + FLEXIBLE_ONION_SIZE) {
++            uint64_t v[4];
++            mem_sample_range(proc->mem_base + FLEXIBLE_ONION, FLEXIBLE_ONION_SIZE, v);
++            fprintf(stderr, "[mem-sample] t=%u flexible size=%llu touched=%llu nonzero=%llu touched2m=%llu nonzero2m=%llu MiB\n",
++                    (n + 1) * period, FLEXIBLE_ONION_SIZE >> 20, v[0] >> 20, v[1] >> 20, v[2] >> 20, v[3] >> 20);
 +        }
 +        fprintf(stderr, "[mem-sample] t=%u TOTAL size=%llu touched=%llu nonzero=%llu touched2m=%llu nonzero2m=%llu MiB\n",
 +                (n + 1) * period, sum[0] >> 20, sum[1] >> 20, sum[2] >> 20, sum[3] >> 20, sum[4] >> 20);
@@ -99,7 +110,6 @@ index 1935cd7..b6da3e2 100644
 +// whatever the save has reached. Written only when the option's name is where 1.11 has it.
 +#define GIVE_ALL_CHAPTERS_NAME 0x108ec67
 +#define GIVE_ALL_CHAPTERS_FLAG 0x1569429
-+static const GuestContext *g_start_task_proc;
 +
 +static void give_all_chapters(void) {
 +    static const char label[] = "Give All Chapters";
@@ -178,7 +188,7 @@ index 1935cd7..b6da3e2 100644
  void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
      const GuestContext *proc = ctx ? (ctx->process_ctx ? ctx->process_ctx : ctx) : NULL;
      uint64_t pp_size = 0, sdk = 0, mp_addr = 0, mp_size = 0, flex_ptr = 0, flex = 0, ext1_ptr = 0, ext2_ptr = 0;
-@@ -254,6 +416,11 @@ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
+@@ -254,6 +426,11 @@ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
      g_direct_size = total;
      g_direct_configured = true;
      pthread_mutex_unlock(&g_direct_mutex);

@@ -35,3 +35,7 @@ La version PS3 tient : 512 Mo d'origine, et 1,5 Go utilisés par `dsouls-nx` (`p
 ## Conclusion
 
 Arrêter la voie PS3 : même avec un gros travail sur les SPU, un jeu fluide n'est pas crédible sur trois Cortex-A57. Avant de basculer sur PS4, mesurer sur le Mac la mémoire écrite par le jeu, avec `PS4Recomp`. Nettement sous 2,5 Go, un prototype se défend. Au-dessus, arrêter.
+
+## Décision du 2026-12-25
+
+Voie PS3 arrêtée. La mesure se fait sur le dump `CUSA00552` 1.11, celui des dépôts cités. Outil : `tools/mesure-memoire/`, un patch sur `Liawyer/TLOU-Remastered-Mac` `7ca6c3f`, relevé avec `PS4_MEM_SAMPLE=<secondes>`.

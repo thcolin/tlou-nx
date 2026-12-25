@@ -1,0 +1,106 @@
+diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
+index 1935cd7..2e08c30 100644
+--- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
++++ b/pkg/runtime/kernel/memory/ps4_direct_mem.c
+@@ -6,6 +6,7 @@
+ #include <string.h>
+ #include <pthread.h>
+ #include <errno.h>
++#include <unistd.h>
+ #include <sys/mman.h>
+ #if defined(__APPLE__)
+ #include <mach/mach.h>
+@@ -204,6 +205,82 @@ static bool guest_read(const GuestContext *proc, uint64_t addr, void *out, size_
+     return true;
+ }
+ 
++#if defined(__APPLE__)
++// PS4_MEM_SAMPLE=<seconds>: logs, for each allocated direct memory block, how much of it was ever
++// touched and how much holds non-zero data, by host page and by 2 MiB chunk.
++#define MEM_SAMPLE_CHUNK (2ULL << 20)
++
++static bool mem_sample_nonzero(const uint8_t *p, size_t n) {
++    const uint64_t *w = (const uint64_t *)p;
++    for (size_t i = 0; i < n / 8; i += 8)
++        if (w[i] | w[i + 1] | w[i + 2] | w[i + 3] | w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7]) return true;
++    return false;
++}
++
++static void mem_sample_range(uint64_t phys, uint64_t size, uint64_t out[4]) {
++    const uint64_t page = vm_page_size;
++    int disp[MEM_SAMPLE_CHUNK / 4096];
++    memset(out, 0, 4 * sizeof(*out));
++    for (uint64_t off = 0; off < size; off += MEM_SAMPLE_CHUNK) {
++        const uint64_t len = size - off < MEM_SAMPLE_CHUNK ? size - off : MEM_SAMPLE_CHUNK;
++        const uint8_t *base = g_phys_base + phys + off;
++        mach_vm_size_t count = len / page;
++        if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)(uintptr_t)base, len,
++                                     (mach_vm_address_t)(uintptr_t)disp, &count) != KERN_SUCCESS)
++            continue;
++        uint64_t touched = 0, nonzero = 0;
++        for (mach_vm_size_t i = 0; i < count; i++) {
++            if (!(disp[i] & (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_PAGED_OUT))) continue;
++            touched++;
++            if (mem_sample_nonzero(base + i * page, page)) nonzero++;
++        }
++        out[0] += touched * page;
++        out[1] += nonzero * page;
++        out[2] += touched ? len : 0;
++        out[3] += nonzero ? len : 0;
++    }
++}
++
++static void *mem_sample_thread(void *arg) {
++    const unsigned period = (unsigned)(uintptr_t)arg;
++    for (unsigned n = 0;; n++) {
++        sleep(period);
++        struct { uint64_t phys, size; int type; } blocks[256];
++        int count = 0;
++        pthread_mutex_lock(&g_direct_mutex);
++        for (DirectMemBlock *b = g_direct_blocks; b && count < 256; b = b->next) {
++            if (b->is_free) continue;
++            blocks[count].phys = (uint64_t)b->phys_offset;
++            blocks[count].size = b->size;
++            blocks[count++].type = b->memory_type;
++        }
++        pthread_mutex_unlock(&g_direct_mutex);
++        uint64_t sum[5] = {0};
++        for (int i = 0; i < count; i++) {
++            uint64_t v[4];
++            mem_sample_range(blocks[i].phys, blocks[i].size, v);
++            fprintf(stderr, "[mem-sample] t=%u type=%d size=%llu touched=%llu nonzero=%llu touched2m=%llu nonzero2m=%llu MiB\n",
++                    (n + 1) * period, blocks[i].type, blocks[i].size >> 20, v[0] >> 20, v[1] >> 20, v[2] >> 20, v[3] >> 20);
++            sum[0] += blocks[i].size;
++            for (int k = 0; k < 4; k++) sum[k + 1] += v[k];
++        }
++        fprintf(stderr, "[mem-sample] t=%u TOTAL size=%llu touched=%llu nonzero=%llu touched2m=%llu nonzero2m=%llu MiB\n",
++                (n + 1) * period, sum[0] >> 20, sum[1] >> 20, sum[2] >> 20, sum[3] >> 20, sum[4] >> 20);
++    }
++    return NULL;
++}
++
++static void mem_sample_start(void) {
++    const char *env = getenv("PS4_MEM_SAMPLE");
++    const int period = env ? atoi(env) : 0;
++    static bool started;
++    if (period <= 0 || started || !g_phys_base) return;
++    started = true;
++    pthread_t t;
++    if (pthread_create(&t, NULL, mem_sample_thread, (void *)(uintptr_t)period) == 0) pthread_detach(t);
++}
++#endif
++
+ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
+     const GuestContext *proc = ctx ? (ctx->process_ctx ? ctx->process_ctx : ctx) : NULL;
+     uint64_t pp_size = 0, sdk = 0, mp_addr = 0, mp_size = 0, flex_ptr = 0, flex = 0, ext1_ptr = 0, ext2_ptr = 0;
+@@ -254,6 +331,10 @@ void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr) {
+     g_direct_size = total;
+     g_direct_configured = true;
+     pthread_mutex_unlock(&g_direct_mutex);
++#if defined(__APPLE__)
++    dm_phys_init();
++    mem_sample_start();
++#endif
+ }
+ 
+ int ps4_direct_mem_init(void) {

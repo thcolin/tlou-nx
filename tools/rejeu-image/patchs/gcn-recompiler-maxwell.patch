@@ -1,3 +1,19 @@
+diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp mac-src/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp
+--- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp	2026-12-25 11:45:25
++++ mac-src/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp	2026-12-26 12:57:59
+@@ -61,10 +61,12 @@
+ constexpr char kCacheId[] = GCN_BUILD_ID "-f" GCN_SHADER_CACHE_FORMAT;
+ 
+ // Tripwires: a new member in one of these types must be added to Write()/Read() below.
++#ifdef _LIBCPP_VERSION // tailles des conteneurs de libc++
+ static_assert(sizeof(InfoPersistent) == 9208, "update gcn_shader_cache.cpp for InfoPersistent");
+ static_assert(sizeof(Info) == 9696, "update gcn_shader_cache.cpp for Info");
+ static_assert(sizeof(StageSpecialization) == 2120, "update gcn_shader_cache.cpp for StageSpecialization");
+ static_assert(sizeof(gcn_shader) == 12400, "update gcn_shader_cache.cpp for gcn_shader");
++#endif
+ static_assert(std::is_trivially_copyable_v<RuntimeInfo>);
+ static_assert(std::is_trivially_copyable_v<Profile>);
+ static_assert(StageSpecialization::MaxStageResources % 64 == 0);
 diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp
 --- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp	2026-12-25 11:45:25
 +++ mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp	2026-12-25 22:47:39

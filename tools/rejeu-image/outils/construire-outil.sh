@@ -1,6 +1,6 @@
 # Compile un outil de tools/rejeu-image/mac contre la copie de travail. Usage : construire-outil.sh convertir
 set -e
-E3=$(cd "$(dirname "$0")" && pwd); R=$HOME/orca/workspaces/tlou-nx/tlou-switch/tools/rejeu-image/mac
+E3=$(cd "$(dirname "$0")" && pwd); R=${DEPOT:?racine du depot}/tools/rejeu-image/mac
 M=$E3/mac-src/3rdparty; G=$E3/mac-cap/runtime/modules/libSceGnmDriver; X=$M/gcn-recompiler/externals
 I="-I$M/gcn-recompiler/include -I$M/gcn-recompiler/src -I$M/spirv-cross -I$G -I$E3/mac-cap/runtime/core -I$X/boost -I$X/fmt/include -I$X/magic_enum/include -I$X/sirit/include -I$X/sirit/externals/SPIRV-Headers/include -I$X/sirit/externals/SPIRV-Headers/include/spirv/unified1 -DGCN_HAVE_MSL -DFMT_HEADER_ONLY -idirafter $E3/olympus/third_party/deko3d/include"
 mkdir -p $E3/outil; cd $E3/outil

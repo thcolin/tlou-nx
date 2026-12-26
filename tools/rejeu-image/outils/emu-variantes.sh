@@ -1,6 +1,6 @@
 # emu3.sh <masque hexadécimal> <secondes> : NRO des variantes dans l'émulateur, sur les deux scènes
 # un dossier neuf à chaque fois : Docker garde sinon l'ancienne liste de fichiers
-cd ~/Projects/perso/switch/ports/tlou/etape3; E=$PWD/emulateur
+cd "${ETAPE3:?dossier de travail}"; E=$PWD/emulateur
 rm -rf $E/envoi-*; D=$E/envoi-$(date +%s); mkdir -p $D; ln -sfn $D $E/sd; echo $1 > $D/emulateur.txt; : > $D/bruts.txt
 cp -c ${PAQUET:-uni/image-emu.tlr} $D/universite.tlr; cp -c ${SHADERS:-uni/shaders-emu.tlr} $D/universite-shaders.tlr
 [ -n "$UNI" ] || { cp -c mil/image-emu.tlr $D/image.tlr; cp -c mil/shaders-emu.tlr $D/boston-shaders.tlr; }

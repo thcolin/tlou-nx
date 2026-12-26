@@ -1,5 +1,5 @@
 # tous les jeux de shaders des deux scènes : GLSL, DKSH, paquets
-cd ~/Projects/perso/switch/ports/tlou/etape3
+cd "${ETAPE3:?dossier de travail}"
 synchro() { mkdir -p $2; for f in $1/*.vert $1/*.frag $1/*.comp; do cmp -s $f $2/${f##*/} || cp $f $2/; done; }
 for s in uni mil; do
   outil/convertir glsl $s/flux/frame_* glsl2-$s | grep "étage "; outil/convertir glsl $s/flux/frame_* glsl540-$s 0.75 | grep "étage "

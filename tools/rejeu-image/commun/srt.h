@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Repris de 3rdparty/gcn-recompiler, dépôt Liawyer/TLOU-Remastered-Mac, commit 7ca6c3f, puis réduit.
 // Lecture des tables de ressources du jeu : programmes SrtOp de gcn-recompiler (GPL-2.0-or-later), réduits aux
 // opérations de ces scènes. Le même code tourne dans convertir, qui le compare à gcn-recompiler, et sur la Switch.
 #pragma once
@@ -21,9 +24,9 @@ static inline int srt_taille(const uint32_t* p) {
     }
 }
 
-// lire(adresse, octets) rend un pointeur vers les octets du jeu, ou nullptr
-template <class L>
-static inline bool srt_executer(const uint32_t* p, uint32_t n, const uint32_t* ud, uint32_t* plat, L&& lire) {
+// lire(adresse, octets) rend un pointeur vers les octets du jeu, ou nullptr ; note(mot, adresse, mots) dit d'où vient chaque valeur
+template <class L, class N>
+static inline bool srt_executer(const uint32_t* p, uint32_t n, const uint32_t* ud, uint32_t* plat, L&& lire, N&& note) {
     uint32_t pile[16], sp = 0, pc = 0;
     uint64_t ptrs[16], cur = 0;
     uint32_t np = 0;
@@ -37,8 +40,8 @@ static inline bool srt_executer(const uint32_t* p, uint32_t n, const uint32_t* u
         case 2: ptrs[np++ & 15] = cur; cur = ptr(cur + (uint64_t)o[1] * 4); pc += 2; break;
         case 3: ptrs[np++ & 15] = cur; cur = ptr(cur + (uint64_t)pile[--sp & 15] * 4); pc += 1; break;
         case 4: cur = ptrs[--np & 15]; pc += 1; break;
-        case 5: plat[o[2]] = mot(cur + (uint64_t)o[1] * 4); pc += 3; break;
-        case 6: plat[o[1]] = mot(cur + (uint64_t)pile[--sp & 15] * 4); pc += 2; break;
+        case 5: note(o[2], cur + (uint64_t)o[1] * 4, 1u); plat[o[2]] = mot(cur + (uint64_t)o[1] * 4); pc += 3; break;
+        case 6: { const uint64_t a = cur + (uint64_t)pile[--sp & 15] * 4; note(o[1], a, 1u); plat[o[1]] = mot(a); pc += 2; break; }
         case 7: pile[sp++ & 15] = plat[o[1]]; pc += 2; break;
         case 8: pile[sp++ & 15] = o[1]; pc += 2; break;
         case 17: pile[(sp - 1) & 15] = ~pile[(sp - 1) & 15]; pc += 1; break;
@@ -61,6 +64,7 @@ static inline bool srt_executer(const uint32_t* p, uint32_t n, const uint32_t* u
             const uint64_t taille = o[2] ? o[2] : pas ? (uint64_t)pas * v[2] : v[2];
             for (uint32_t i = 0; i < o[4]; i++) {
                 const uint64_t d = (uint64_t)o[3] + 4 * i;
+                if (base && d + 4 <= taille) note(o[5] + i, base + d, 1u);
                 plat[o[5] + i] = base && d + 4 <= taille ? mot(base + d) : 0;
             }
             pc += 8;
@@ -69,6 +73,7 @@ static inline bool srt_executer(const uint32_t* p, uint32_t n, const uint32_t* u
         case 35: if (!pile[--sp & 15]) memset(plat + o[1], 0, o[2] * 4); pc += 3; break;
         case SRT_COPIE_SUITE: {
             const uint64_t a = cur + (uint64_t)o[1] * 4;
+            note(o[2], a, o[3]);
             const uint32_t* q = lire(a, o[3] * 4);
             if (q) memcpy(plat + o[2], q, o[3] * 4);
             else for (uint32_t i = 0; i < o[3]; i++) plat[o[2] + i] = mot(a + 4 * i);
@@ -80,6 +85,9 @@ static inline bool srt_executer(const uint32_t* p, uint32_t n, const uint32_t* u
     }
     return true;
 }
+
+template <class L>
+static inline bool srt_executer(const uint32_t* p, uint32_t n, const uint32_t* ud, uint32_t* plat, L&& lire) { return srt_executer(p, n, ud, plat, lire, [](uint32_t, uint64_t, uint32_t) {}); }
 
 static inline std::vector<uint32_t> srt_serrer(const std::vector<uint32_t>& p) {
     std::vector<uint32_t> r;

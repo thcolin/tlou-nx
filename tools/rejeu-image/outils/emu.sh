@@ -1,5 +1,5 @@
 # emu.sh <scène> <nom> <secondes>
-cd ~/Projects/perso/switch/ports/tlou/etape3
+cd "${ETAPE3:?dossier de travail}"
 bash emu-paquet.sh $1 $2 $4 > t/emu.txt 2>&1
 : > emulateur/rac/sdcard/switch/tlou-rejeu/journal.txt
 rm -f emulateur/rac/sdcard/switch/tlou-rejeu/etapes/*

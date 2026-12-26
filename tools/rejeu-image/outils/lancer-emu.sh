@@ -1,6 +1,6 @@
 #!/bin/bash
 # lancer-emu.sh <nro> <secondes> : le NRO dans Ryujinx sans écran, réseau coupé, 5 Go au plus
-cd ~/Projects/perso/switch/ports/tlou/etape3/emulateur
+cd "${ETAPE3:?dossier de travail}"/emulateur
 mkdir -p rac/sdcard/switch/tlou-rejeu
 cp "$1" rac/essai.nro
 docker rm -f tlou-emu-run >/dev/null 2>&1

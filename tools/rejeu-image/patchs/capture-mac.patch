@@ -1,13 +1,15 @@
-diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+diff --color -u -r -x *.o -x *.d -x .DS_Store ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 --- ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm	2026-12-25 17:24:20
-+++ mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm	2026-12-25 22:39:43
-@@ -4607,6 +4607,40 @@
++++ mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm	2026-12-26 12:47:46
+@@ -4607,6 +4607,43 @@
  ShaderSelection g_select;
  bool g_learning = false, g_keyed = false;
  SelectKey g_learn_key;
 +// Capture compacte (PS4_TLOU_FLUX=1) : flux.bin ne contient que les pages de 16 Kio qui changent entre deux passes,
 +// les paquets PM4 dans l'ordre d'exécution, et chaque texture du GPU une seule fois, à son premier usage.
 +FILE* g_flux = nullptr;
++// PS4_TLOU_FLUX=N : N images de suite, avec les appels du jeu (kind 4 à 8) ; les pages écrites par le GPU ne sont pas gardées.
++int g_suite = 1, g_suite_faites = 0;
 +std::unordered_map<uint64_t, uint64_t> g_pages;
 +std::set<std::pair<uint64_t, uint32_t>> g_vues;
 +uint64_t PageHash(const uint8_t* p) {
@@ -36,19 +38,21 @@ diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver
 +            auto [it, neuf] = g_pages.try_emplace(p, h);
 +            if (!neuf && it->second == h) continue;
 +            it->second = h;
++            if (kind == 2 && g_suite > 1) continue;
 +            FluxRec(kind, pass, p, 0, S.ctx->mem_base + p, (uint32_t)kPage);
 +        }
 +}
  uint32_t g_unknown = 0; // selected passes of the captured frame whose key the learning frame had not
  std::vector<ShaderSelection::Range> g_learn_reads, g_learn_writes;
  // a guest memory dispatch (GmRunSync): its inputs were stored after its probe, before
-@@ -4664,6 +4698,14 @@
+@@ -4664,6 +4701,15 @@
      }
      fprintf(stderr, "[gnm-capture] capturing frame %llu into %s\n", (unsigned long long)frame, w->Dir().c_str());
      g_writer = std::move(w);
-+    if (getenv("PS4_TLOU_FLUX")) {
-+        g_replay_all = true;
-+        g_next = 0;
++    if (getenv("PS4_TLOU_FLUX")) g_replay_all = true, g_next = 0;
++    if (getenv("PS4_TLOU_FLUX") && !g_flux) {
++        g_suite = std::max(1, atoi(getenv("PS4_TLOU_FLUX")));
++        g_suite_faites = 0;
 +        g_pages.clear();
 +        g_vues.clear();
 +        g_flux = fopen((g_writer->Dir() + "/flux.bin").c_str(), "wb");
@@ -57,21 +61,24 @@ diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver
  }
  
  bool Replayable(uint32_t idx) {
-@@ -4777,7 +4819,7 @@
+@@ -4777,7 +4823,7 @@
      tr.role = "t" + std::to_string(g_tex.size()) + "_" + role;
      tr.written = written;
      tr.id = gid;
 -    if (g_pass->replayable) {
-+    if (g_pass->replayable && (!g_flux || g_vues.insert({(uint64_t)(uintptr_t)t, 0}).second)) {
++    if (g_pass->replayable && (!g_flux || g_suite == 1) && (!g_flux || g_vues.insert({(uint64_t)(uintptr_t)t, 0}).second)) {
          std::vector<uint8_t> raw;
          if (!g_budget.Fits(RawSize(gid))) tr.readback = kReadbackBudget; // not read at all
          else if (ReadForPass(t, &tr, &raw)) g_writer->SavePre(g_pass->index, &tr, raw, &g_budget);
-@@ -5027,13 +5069,21 @@
+@@ -5027,13 +5073,24 @@
      }
      // estimated lengths (fetch shaders, ApproxImageBytes) may reach into guard pages: only readable
      // guest memory is stored
 -    if (p->replayable && !g_inputs_taken)
-+    if (g_flux && !g_inputs_taken) FluxPages(g_reads, 1, p->index);
++    if (g_flux && !g_inputs_taken) {
++        if (g_suite > 1) for (const BufferRec& b : p->buffers) if (b.written) g_reads.push_back({b.addr, b.size});
++        FluxPages(g_reads, 1, p->index);
++    }
 +    if (p->replayable && !g_flux && !g_inputs_taken)
          for (auto& [a, n] : ClampReadable(S.ctx->mem_base, CoalescePages(g_reads, S.ctx->mem_size)))
              p->inputs.push_back(g_writer->Snapshot(S.ctx->mem_base, a, n));
@@ -90,7 +97,7 @@ diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver
              if (b.written)
                  for (auto& [a, n] : ClampReadable(S.ctx->mem_base, {{b.addr, b.size}}))
                      p->outputs.push_back(g_writer->Snapshot(S.ctx->mem_base, a, n));
-@@ -5042,7 +5092,7 @@
+@@ -5042,7 +5099,7 @@
      }
      g_inputs_taken = false;
      g_guest_written.clear();
@@ -99,16 +106,18 @@ diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver
          // the pass has completed: what it read must still be what was stored (a guest thread
          // rewriting a buffer, or other GPU work writing a sampled texture, would make the stored
          // pass differ from the one that ran)
-@@ -5063,7 +5113,7 @@
+@@ -5062,8 +5119,9 @@
+         // limits the raw files: the view is always made
          if (!tr.written || (!tr.readback.empty() && tr.readback != kReadbackBudget)) continue;
          std::vector<uint8_t> raw;
++        if (g_flux && g_suite > 1 && !(tr.id.mtl_format == 90 && tr.id.mtl_width >= 1280)) continue;
          if (!ReadForPass(g_tex[i], &tr, &raw)) continue;
 -        g_writer->SavePost(p->index, p->replayable, &tr, raw, &g_budget, g_thumb);
 +        g_writer->SavePost(p->index, p->replayable && !g_flux, &tr, raw, &g_budget, g_thumb);
      }
      g_writer->AddPass(std::move(*p));
      delete p;
-@@ -5082,6 +5132,8 @@
+@@ -5082,6 +5140,8 @@
      if (g_pass->replayable) {
          std::vector<std::pair<uint64_t, uint64_t>> in = g_reads;
          in.insert(in.end(), accessed.begin(), accessed.end());
@@ -117,15 +126,24 @@ diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver
          for (auto& [a, n] : ClampReadable(S.ctx->mem_base, CoalescePages(in, S.ctx->mem_size)))
              g_pass->inputs.push_back(g_writer->Snapshot(S.ctx->mem_base, a, n));
          g_inputs_taken = true;
-@@ -5103,6 +5155,7 @@
+@@ -5103,6 +5163,8 @@
          fprintf(stderr, "[gnm-capture] frame %llu: %u selected passes had no matching pass in the learning frame (the "
                          "frames differ: occurrences shifted, producers of those passes may be missing or wrong)\n",
                  (unsigned long long)g_writer->Frame(), g_unknown);
-+    if (g_flux) fclose(g_flux), g_flux = nullptr;
++    const bool encore = g_flux && ++g_suite_faites < g_suite;
++    if (g_flux && !encore) fclose(g_flux), g_flux = nullptr;
      std::string err;
      if (g_writer->Finish(&err))
          fprintf(stderr, "[gnm-capture] frame %llu: %zu passes written to %s (%llu MiB raw, %llu write failures)\n",
-@@ -9934,6 +9987,7 @@
+@@ -5111,6 +5173,7 @@
+     else
+         fprintf(stderr, "[gnm-capture] %s\n", err.c_str());
+     g_writer.reset();
++    if (encore) Setup(S.present_idx + 1, S.ctx->mem_size);
+ }
+ 
+ // Shutdown: the captured frame never presented (the game quit during it); what was recorded is
+@@ -9934,6 +9997,7 @@
      static const char* dir = getenv("PS4_SCREENSHOT_DIR");
      if (const int req = g_ps4_gnm_dump_request) {
          g_ps4_gnm_dump_request = 0;
@@ -133,29 +151,87 @@ diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver
          if (req & 1) s_req_rt_present = present_idx + 1;
          if (req & 2) s_req_draws_present = present_idx + 1;
          if (req & 4) { // trace the work of the next present (like PS4_GNM_TRACE=p<next>:1)
-@@ -16807,6 +16861,10 @@
+@@ -16807,6 +16871,15 @@
  
  } // namespace ps4draw
  
 +extern "C" void ps4_tlou_pm4(uint32_t file, const uint32_t* w, uint32_t n) {
 +    namespace c = ps4draw::cap;
-+    if (c::g_flux && c::InFrame()) c::FluxRec(3, c::g_next, 0, file, w, n * 4);
++    if (c::g_flux && c::InFrame() && c::g_suite == 1) c::FluxRec(3, c::g_next, 0, file, w, n * 4);
 +}
++// Un appel du jeu, puis la mémoire que le processeur de commandes lit lui-même
++extern "C" bool ps4_tlou_suite(void) { namespace c = ps4draw::cap; return c::g_flux && c::g_suite > 1 && c::InFrame(); }
++extern "C" void ps4_tlou_appel(uint32_t kind, const void* d, uint32_t n) { if (ps4_tlou_suite()) ps4draw::cap::FluxRec(kind, ps4draw::cap::g_next, 0, 0, d, n); }
++extern "C" void ps4_tlou_lu(uint64_t a, uint64_t n) { if (ps4_tlou_suite() && n) ps4draw::cap::FluxPages({{a, n}}, 1, ps4draw::cap::g_next); }
++extern "C" bool ps4_tlou_premier(void) { static FILE* vu; if (!ps4_tlou_suite() || vu == ps4draw::cap::g_flux) return false; vu = ps4draw::cap::g_flux; return true; }
  extern "C" void ps4_gnm_guest_remapped(uint64_t addr, uint64_t size) {
      std::lock_guard<std::mutex> lk(ps4draw::g_remap_mutex);
      ps4draw::g_remapped.push_back({addr, size});
-diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
+diff --color -u -r -x *.o -x *.d -x .DS_Store ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
 --- ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm	2026-12-25 17:24:20
-+++ mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm	2026-12-25 22:39:44
-@@ -782,6 +782,7 @@
- // filler: the CP skips just the header. Frostbite pads compute rings with it before each IB.
- static inline bool IsNopPad(uint32_t header) { return header == 0xffff1000u; }
++++ mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm	2026-12-26 12:48:01
+@@ -542,6 +542,12 @@
+     return true;
+ }
  
 +extern "C" void ps4_tlou_pm4(uint32_t file, const uint32_t* w, uint32_t n);
- static std::atomic<bool> s_logged_ce{false};
++extern "C" bool ps4_tlou_suite(void);
++extern "C" bool ps4_tlou_premier(void);
++extern "C" void ps4_tlou_appel(uint32_t kind, const void* d, uint32_t n);
++extern "C" void ps4_tlou_lu(uint64_t a, uint64_t n);
++static void SuiteEtat();
+ static inline bool DecodeIndirectBuffer(GuestContext *ctx, const uint32_t *p, uint32_t payload_dw,
+                                         const uint32_t **out_words, uint32_t *out_dw) {
+     if (payload_dw < 3) return false;
+@@ -550,6 +556,7 @@
+     if (ib_size_dw == 0) return false;
+     const uint32_t *w = (const uint32_t *)GuestMemPtr(ctx, ib_addr, (size_t)ib_size_dw * 4);
+     if (!w) return false;
++    ps4_tlou_lu(ib_addr, (uint64_t)ib_size_dw * 4);
+     *out_words = w;
+     *out_dw = ib_size_dw;
+     return true;
+@@ -606,6 +613,8 @@
+     uint32_t n = cmd & 0x1FFFFF;
+     bool sas = (cmd >> 26) & 1, das = (cmd >> 27) & 1;
+     if (n == 0 || p[3] == 0x3022C || das || sas) return;
++    if (src_sel != 2 && src_sel != 1) ps4_tlou_lu(src, n);
++    if (dst_sel != 1) ps4_tlou_lu(dst, n);
+     uint8_t *gds = ps4draw::Gds();
+     bool dst_gds = dst_sel == 1;
+     bool src_gds = src_sel == 1;
+@@ -669,6 +678,14 @@
+ static int g_gnm_stats = -1;
+ static std::atomic<uint64_t> g_gnm_hist[256];
  
- // Runs the CE until it blocks on WAIT_ON_DE_COUNTER_DIFF (unless `force`) or finishes.
-@@ -1002,6 +1003,7 @@
++static uint8_t g_const_ram[0x10000];
++// Registres, mémoire des constantes et GDS au début de la suite
++static void SuiteEtat() {
++    if (!ps4_tlou_premier()) return;
++    ps4_tlou_appel(7, g_liverpool_regs, sizeof g_liverpool_regs);
++    ps4_tlou_appel(8, g_const_ram, sizeof g_const_ram);
++    ps4_tlou_appel(9, ps4draw::Gds(), 0x10000);
++}
+ static void EnsureRegDefaults() {
+     static std::once_flag s_regs_init;
+     std::call_once(s_regs_init, []() {
+@@ -769,7 +786,6 @@
+ // Constant engine (CCB): constant RAM writes/dumps, interleaved with the DE through the
+ // CE/DE counters (shadPS4 Liverpool::ProcessCeUpdate + WaitOnCeCounter/IncrementDeCounter).
+ // ---------------------------------------------------------------------------
+-static uint8_t g_const_ram[0x10000];
+ 
+ struct CeState {
+     using Frame = ps4gnm_ib::Frame;
+@@ -832,6 +848,7 @@
+             const uint32_t n = (p[2] & 0x7FFF) * 4;
+             const uint32_t off = p[3] & 0xFFFF;
+             const void *src = GuestMemPtr(ctx, addr, n);
++            ps4_tlou_lu(addr, n);
+             if (src && (uint64_t)off + n <= sizeof(g_const_ram)) memcpy(g_const_ram + off, src, n);
+             break;
+         }
+@@ -1002,6 +1019,7 @@
  
              // PS4_GNM_STATS=1: histogram of type-3 opcodes, printed every 600 submits.
              if (g_gnm_stats) g_gnm_hist[opcode]++;
@@ -163,7 +239,7 @@ diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver
  
              switch (opcode) {
              case PM4_OP_SET_CONFIG_REG: ApplySetReg(0x2000, payload, payload_dw); break;
-@@ -1298,6 +1300,7 @@
+@@ -1298,6 +1316,7 @@
          if (f.pc + 1 + payload_dw > f.dw) return; // truncated: step 0 drops the rest
          const uint32_t *payload = &f.words[f.pc + 1];
          pk.step = 1 + payload_dw;
@@ -171,6 +247,51 @@ diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver
          switch (opcode) {
          case PM4_OP_RELEASE_MEM:
              if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueCompute);
+@@ -1700,6 +1719,14 @@
+     CpTimer cp_timer;
+     const uint32_t slot = queue_slot % kMaxComputeQueues;
+     ComputeQueueState &q = g_cq[slot];
++    if (ps4_tlou_suite()) {
++        SuiteEtat();
++        const uint64_t a = (const uint8_t *)words - ctx->mem_base, r = read_ptr ? (const uint8_t *)read_ptr - ctx->mem_base : 0;
++        ps4_tlou_lu(a, (uint64_t)size_dw * 4);
++        if (r) ps4_tlou_lu(r, 4);
++        const uint64_t e[7] = {slot, pipe_id, a, size_dw, r, ring_size_dw ? (read_base_dw + size_dw) % ring_size_dw : 0, 0};
++        ps4_tlou_appel(5, e, sizeof e);
++    }
+     @autoreleasepool {
+         ComputeSubmit sub;
+         sub.ctx = ctx;
+@@ -1751,6 +1778,17 @@
+         }
+     }
+ 
++    if (ps4_tlou_suite()) {
++        SuiteEtat();
++        std::vector<uint64_t> e{count};
++        for (uint32_t b = 0; b < count; b++) {
++            const uint64_t c = ccb_gpu_addrs && ccb_sizes_in_bytes ? ccb_gpu_addrs[b] : 0, cn = c ? ccb_sizes_in_bytes[b] : 0;
++            ps4_tlou_lu(dcb_gpu_addrs[b], dcb_sizes_in_bytes[b]);
++            ps4_tlou_lu(c, cn);
++            e.insert(e.end(), {dcb_gpu_addrs[b], dcb_sizes_in_bytes[b], c, cn});
++        }
++        ps4_tlou_appel(4, e.data(), (uint32_t)e.size() * 8);
++    }
+     @autoreleasepool {
+         for (uint32_t b = 0; b < count; b++) {
+             GfxSubmit sub;
+@@ -1781,6 +1819,10 @@
+     const uint64_t pace_word = // as the title flips
+         ps4_metal_screen_pace_word(mem_ctx ? mem_ctx->mem_base : nullptr, mem_ctx ? mem_ctx->mem_size : 0);
+     std::scoped_lock lock(g_state.mutex);
++    if (ps4_tlou_suite()) {
++        const uint64_t e[6] = {addr, width, height, pitch, tiling_mode, pixel_format};
++        ps4_tlou_appel(6, e, sizeof e);
++    }
+     std::function<void()> fn;
+     if (on_done) fn = [on_done, arg]() { on_done(arg); };
+     if (g_gfx.active || !g_gfx.pending.empty()) {
+diff --color -u -r -x *.o -x *.d -x .DS_Store ../etape2/mac-h/runtime/modules/libScePad/ps4_pad.m mac-cap/runtime/modules/libScePad/ps4_pad.m
 --- ../etape2/mac-h/runtime/modules/libScePad/ps4_pad.m	2026-12-25 17:24:20
 +++ mac-cap/runtime/modules/libScePad/ps4_pad.m	2026-12-25 22:39:44
 @@ -714,7 +714,7 @@

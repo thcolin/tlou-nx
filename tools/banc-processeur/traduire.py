@@ -22,6 +22,10 @@ import promote_regs  # noqa: E402
 sys.path.insert(1, str(Path(__file__).resolve().parent))
 import simd_ajouts  # noqa: E402
 import os  # noqa: E402
+PORTAGE = None
+if os.environ.get('PORTAGE'):  # tools/portage : x87 et le reste de libc
+    sys.path.insert(1, str(Path(__file__).resolve().parents[1] / 'portage'))
+    import instructions as PORTAGE  # noqa: E402
 OPTIONS = tuple(x for x in os.environ.get('AMELIORER', '').split(',') if x)
 if OPTIONS:
     import ameliorations
@@ -48,6 +52,8 @@ while (at := image.find(b'\x01\x1b\x03\x3b', at)) >= 0:
     except Exception:
         pass
     at += 4
+ehframe_seul = dict(bornes)
+MODULES = [(0, 0x1c00000), (0x1c00000, 0x1dc0000), (0x1dc0000, 0x1ec0000), (0x1ec0000, 0x2050000), (0x2050000, 0x2146000)]
 connues = sorted({int(m, 16) for f in ASM.glob('code_*.s') for m in re.findall(r'^\.globl _fn_0x([0-9a-f]+)$', f.read_text(), re.M)})
 debuts = sorted(bornes)
 import bisect  # noqa: E402
@@ -76,7 +82,7 @@ traduire_ins = X64Recompiler.translate_instruction
 
 def traduire_simple(self, ins):
     s = simd_ajouts.SIMPLES.get(amf_m(ins))
-    return [s] if s else traduire_ins(self, ins)
+    return [s] if s else PORTAGE and PORTAGE.traduire(self, ins) or traduire_ins(self, ins)
 
 
 X64Recompiler.translate_instruction = traduire_simple
@@ -92,16 +98,34 @@ todo = [int(l.split()[0], 16) for l in GRAINES.read_text().split('\n') if l.stri
 rec = X64Recompiler(b'', 0)
 rec.functions = {}
 rec.jump_tables = amf.JUMP_TABLES
-faites, instr = {}, 0
-while todo:
-    f = todo.pop()
-    if f in faites or f in natives or not 0 < f < 0x2146000:
-        continue
-    faites[f] = ameliorations.traduire(rec, image, f, OPTIONS) if OPTIONS else translate(rec, image, f)
-    amf.JUMP_TABLES.clear()  # certaines tables détectées dépassent la fonction de très loin
-    for m in re.finditer(r'x64_dispatch\(ctx, 0x([0-9a-f]+)ULL\)', faites[f]):
-        todo.append(int(m.group(1), 16))
+faites = {}
+debuts_ins = amf.jumptables._instruction_starts  # décodait parfois jusqu'au bout de l'image : 130 Mo par fonction
+amf.jumptables._instruction_starts = lambda code, lo, hi: debuts_ins(code, lo, min(hi, lo + max(bornes.values())))
+# les cibles de PS4Recomp comprennent des données de .rodata, qui commence après la dernière fonction de .eh_frame
+fins = [max(a + n for a, n in ehframe_seul.items() if d <= a < f) for d, f in MODULES]
+code = lambda f: any(d < f < e for (d, _), e in zip(MODULES, fins))
+fins[0] = 0x1089000  # la PLT de l'exécutable suit son code
+utile = lambda f: f not in faites and f not in natives and code(f)  # noqa: E731
 
+
+def lot(fs):
+    r = {}
+    for f in fs:
+        r[f] = ameliorations.traduire(rec, image, f, OPTIONS) if OPTIONS else translate(rec, image, f)
+        amf.JUMP_TABLES.clear()  # certaines tables détectées dépassent la fonction de très loin
+        amf.jumptables._STARTS_CACHE.clear()
+    return r
+
+
+import multiprocessing  # noqa: E402
+with multiprocessing.get_context('fork').Pool(int(os.environ.get('TACHES', '1'))) as pool:
+    while todo := sorted({f for f in todo if utile(f)}):
+        for r in pool.imap_unordered(lot, [todo[i:i + 200] for i in range(0, len(todo), 200)]):
+            faites.update(r)
+        todo = [int(x, 16) for f in todo for x in re.findall(r'x64_dispatch\(ctx, 0x([0-9a-f]+)ULL\)', faites[f])]
+        print(len(faites), 'fonctions', flush=True)
+
+print([hex(x) for x in fins])
 GAME = OL / 'switch/source/game'
 shutil.rmtree(GAME, ignore_errors=True)
 GAME.mkdir(parents=True)

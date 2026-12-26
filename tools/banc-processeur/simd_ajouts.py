@@ -73,5 +73,5 @@ _r(permilps, 'PERMILPS'); _r(pblendw, 'PBLENDW'); _r(blendpd, 'BLENDPD'); _r(dpp
 _r(packuswb, 'PACKUSWB'); _r(psadbw, 'PSADBW'); _r(addsubps, 'ADDSUBPS'); _r(cvtph2ps, 'CVTPH2PS')  # noqa: E702
 _r(simd.h_mov_full, 'LDDQU', 'MOVNTPS', 'MOVNTDQ', 'MOVNTDQA')
 
-SIMPLES = {'PAUSE': '/* pause */', 'LFENCE': '__asm__ volatile("dmb ishld" ::: "memory");', 'SFENCE': '__asm__ volatile("dmb ishst" ::: "memory");',
+SIMPLES = {'PAUSE': 'x64_pause(ctx);', 'LFENCE': '__asm__ volatile("dmb ishld" ::: "memory");', 'SFENCE': '__asm__ volatile("dmb ishst" ::: "memory");',
            'RDTSC': '{ const uint64_t tsc = x64_tsc(); ctx->rax = (uint32_t)tsc; ctx->rdx = tsc >> 32; }'}

@@ -6,18 +6,17 @@ set -u
 ici=$(cd "$(dirname "$0")" && pwd)
 ps4=${PS4_DIR:-$HOME/Projects/perso/switch/ports/tlou/ps4}
 app=$1 niveau=$2 out=$3 commande=$4
-pid=
+. "$ici/../mesure-memoire/verrou.sh"; pid=
 fin() {
   if [ -n "$pid" ]; then
     kill "$pid" 2>/dev/null
     for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
     kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
   fi
-  rmdir "$ps4/verrou-jeu"
+  rendre_verrou
 }
-for _ in $(seq 1 ${ATTENTE:-3600}); do mkdir "$ps4/verrou-jeu" 2>/dev/null && pris=1 && break; sleep 1; done
-[ "${pris:-0}" = 1 ] || { echo "verrou toujours pris"; exit 1; }
-trap fin EXIT; trap 'exit 130' INT TERM
+trap fin EXIT; trap 'exit 130' INT TERM HUP
+prendre_verrou "$ps4" "${ATTENTE:-3600}" || exit 1
 pad() { for c in "$@"; do echo "$c" >> "$out/pad.txt"; done; }
 images() { grep -oE 'Presenting frame [0-9]+' "$out/jeu.log" | tail -1 | grep -oE '[0-9]+$' || echo 0; }
 X="p 4000 100"; BAS="p 40 80"; GAUCHE="p 80 80"; CARRE="p 8000 100"

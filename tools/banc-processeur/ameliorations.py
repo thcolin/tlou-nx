@@ -344,6 +344,15 @@ def traduire_ymm(rec, ins):
             t += ['{', f'    X64Vec a = {s}; X64Vec r; memset(&r, 0, sizeof(r));'] + \
                  [f'    r.f32[{i}] = xv_demi(a.u16[{i + 4 * h}]);' for i in range(4)] + [f'    ctx->vec[{r[0] + 16 * h}] = r;', '}']
         return t
+    if b == 'PERM2F128' and r[2] is not None:
+        k = ins.immediate(3)
+        s = [r[2 if k >> 4 * h & 2 else 1] + 16 * (k >> 4 * h & 1) for h in (0, 1)]
+        if not k & 0x88:
+            return ['{', f'    X64Vec a = ctx->vec[{s[0]}]; X64Vec b = ctx->vec[{s[1]}];', f'    ctx->vec[{r[0]}] = a;', f'    ctx->vec[{r[0] + 16}] = b;', '}']
+    if b == 'CVTPD2PS' and r[1] is not None:
+        return ['{', f'    X64Vec a = ctx->vec[{r[1]}]; X64Vec b = ctx->vec[{r[1] + 16}]; X64Vec r; memset(&r, 0, sizeof(r));',
+                '    r.f32[0] = (float)a.f64[0]; r.f32[1] = (float)a.f64[1]; r.f32[2] = (float)b.f64[0]; r.f32[3] = (float)b.f64[1];',
+                f'    ctx->vec[{r[0]}] = r;', '}'] + zero(r[0] + 16)
     raise Refus(nom(ins))
 
 
@@ -487,7 +496,8 @@ def traduire(rec, code, fn, options=('drapeaux', 'scalaire', 'ymm')):
     bits = lambda f: sum(1 << i for i, x in enumerate(('of', 'sf', 'zf', 'af', 'cf', 'pf')) if x in f)  # noqa: E731
     noms = lambda b: frozenset(x for i, x in enumerate(('of', 'sf', 'zf', 'af', 'cf', 'pf')) if b >> i & 1)  # noqa: E731
     lus = [0 if k in cons else bits(flag_set(i.rflags_read)) for k, i in enumerate(ins_list)]
-    ecrits = [bits(flag_set(i.rflags_modified)) for i in ins_list]
+    # « repe » avec rcx nul laisse les drapeaux d'avant
+    ecrits = [0 if i.has_repe_prefix or i.has_repne_prefix else bits(flag_set(i.rflags_modified)) for i in ins_list]
     vivants = en_arriere(n, suiv, lambda k, v: lus[k], lambda k: ecrits[k], 0, lambda v: 0, 63)
     lignes = [f'void f_0x{fn:x}(X64Ctx *ctx) {{'] + ['    ' + x for x in decl] + [f'L_0x{fn:x}:']
     for k, ins in enumerate(ins_list):

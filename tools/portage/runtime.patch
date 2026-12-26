@@ -1,0 +1,1013 @@
+diff --color -ruN a/runtime/core/recomp_context.h b/runtime/core/recomp_context.h
+--- a/runtime/core/recomp_context.h
++++ b/runtime/core/recomp_context.h
+@@ -46,6 +46,10 @@
+   double f64[2];
+ } xmm_reg_t;
+ 
++// Registre vectoriel de x64recomp (code traduit en C)
++typedef union { uint8_t u8[32]; uint16_t u16[16]; uint32_t u32[8]; uint64_t u64[4]; int8_t s8[32]; int16_t s16[16];
++                int32_t s32[8]; int64_t s64[4]; float f32[8]; double f64[4]; } X64Vec;
++
+ // Guest CPU context
+ typedef struct GuestContext {
+   uint64_t rax;
+@@ -126,6 +130,11 @@
+   // Lives here rather than in a C thread-local because the hot path must not call into the C
+   // library to reach it.
+   uint32_t spin_pause_streak;
++
++  // Code traduit en C : registres vectoriels, et le reste de ce que x64recomp range dans son contexte.
++  uint64_t image_base;
++  X64Vec vec[33];
++  bool terminated;
+ } GuestContext;
+ 
+ #define RECOMP_MAX_JMP_RECORDS 64
+@@ -437,7 +446,11 @@
+ static inline uint64_t recomp_rdtsc(void) {
+ #if defined(__aarch64__)
+   uint64_t val, frq;
++#ifdef __SWITCH__ // Horizon réserve cntvct_el0 au noyau
++  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(val));
++#else
+   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(val));
++#endif
+   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+   if (frq == 0) return val;
+   return (uint64_t)(((unsigned __int128)val * RECOMP_TSC_FREQ) / frq);
+diff --color -ruN a/runtime/core/recomp_runtime.c b/runtime/core/recomp_runtime.c
+--- a/runtime/core/recomp_runtime.c
++++ b/runtime/core/recomp_runtime.c
+@@ -19,7 +19,12 @@
+ #include <fcntl.h>
+ #include <mach-o/dyld.h>
+ #include <spawn.h>
++#else
++#include <execinfo.h>
+ #endif
++#ifdef __SWITCH__
++#include "switch/memoire.h"
++#endif
+ #if defined(__arm64__) || defined(__aarch64__)
+ #include <arm_neon.h>
+ #endif
+@@ -408,10 +413,16 @@
+     guest_mem_sz = image_size + 0x20000ULL;
+   }
+ 
++#ifdef __SWITCH__
++  guest_mem_sz = PORTAGE_ESPACE;
++  uint8_t *mem = portage_espace();
++  if (!mem) mem = (uint8_t *)MAP_FAILED;
++#else
+   // HLE modules tell host pointers from guest addresses by range ([mem_base, mem_base + size)
+   // vs. [0, size)), so the host mapping must lie above every guest address.
+   uint8_t *mem = (uint8_t *)mmap((void *)(uintptr_t)guest_mem_sz, guest_mem_sz, PROT_READ | PROT_WRITE,
+                                  MAP_ANON | MAP_PRIVATE, -1, 0);
++#endif
+   if (mem == MAP_FAILED) {
+     perror("mmap guest memory");
+     free(ctx);
+@@ -675,6 +686,13 @@
+          image_sz, (double)ctx->mem_size / (1024.0 * 1024.0));
+ 
+   if (sz > 0) {
++#ifdef __SWITCH__
++    if (fread(ctx->mem_base, 1, image_sz, fp) != image_sz) {
++      fprintf(stderr, "[ps4-recomp] lecture incomplète de %s\n", path);
++      fclose(fp);
++      return NULL;
++    }
++#else
+     // Mapped, not read: pages the game does not write stay backed by the file, so macOS can drop
+     // them under memory pressure instead of compressing or swapping them.
+     if (mmap(ctx->mem_base, image_sz, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fileno(fp), 0) ==
+@@ -683,6 +701,7 @@
+       fclose(fp);
+       return NULL;
+     }
++#endif
+   }
+   fclose(fp);
+ 
+@@ -1344,6 +1363,9 @@
+   uint64_t res = best->addr;
+   recomp_vm_note_change();
+   pthread_mutex_unlock(&proc->vm_mutex);
++#ifdef __SWITCH__
++  portage_alloue(res, size);
++#endif
+   // printed after the unlock: stdout may block, and vm_mutex is also taken by the renderer
+   printf("[ps4-vm] recomp_vm_alloc_named_aligned SUCCESS: addr=0x%llx\n",
+          (unsigned long long)res);
+@@ -1456,6 +1478,9 @@
+   recomp_vm_note_change();
+ 
+   pthread_mutex_unlock(&proc->vm_mutex);
++#ifdef __SWITCH__
++  if (prot != PROT_NONE) portage_alloue(aligned_addr, size);
++#endif
+   return aligned_addr;
+ }
+ 
+@@ -1686,7 +1711,7 @@
+   for (size_t i = 0; i < k; i++) {
+     ps4_direct_mem_on_unmap(proc, ranges[i].addr, ranges[i].size);
+     if (proc->mem_base && ranges[i].addr + ranges[i].size <= proc->mem_size) {
+-#if defined(__APPLE__) || defined(__linux__)
++#if defined(__APPLE__) || defined(__linux__) || defined(__SWITCH__)
+       madvise(proc->mem_base + ranges[i].addr, ranges[i].size, MADV_DONTNEED);
+ #endif
+     }
+diff --color -ruN a/runtime/core/recomp_sse42.c b/runtime/core/recomp_sse42.c
+--- a/runtime/core/recomp_sse42.c
++++ b/runtime/core/recomp_sse42.c
+@@ -132,3 +132,20 @@
+     const int lb = explicit_len(ctx->rdx, n);
+     cmpstri_result(ctx, cmpstr(a, la, b, lb, n, imm8), la, lb, n, imm8);
+ }
++
++// Pour le code traduit en C (tools/portage/commun/x87.h).
++typedef struct { uint64_t indice; X64Vec masque; uint8_t cf, zf, sf, of; } X64Chaine;
++X64Chaine x64_pcmpistr_16(const void *va, const void *vb, int imm);
++X64Chaine x64_pcmpistr_16(const void *va, const void *vb, int imm) {
++    const int n = (imm & CMPSTR_WORDS) ? 8 : 16;
++    const int la = implicit_len(va, n, (uint8_t)imm), lb = implicit_len(vb, n, (uint8_t)imm);
++    const uint32_t r = cmpstr(va, la, vb, lb, n, (uint8_t)imm);
++    X64Chaine c;
++    memset(&c, 0, sizeof c);
++    c.indice = r ? (uint64_t)((imm & CMPSTR_MSB) ? 31 - __builtin_clz(r) : __builtin_ctz(r)) : (uint64_t)n;
++    if (imm & 0x40) {
++        for (int i = 0; i < n; i++) if (r >> i & 1) { if (n == 8) c.masque.u16[i] = 0xffff; else c.masque.u8[i] = 0xff; }
++    } else c.masque.u32[0] = r;
++    c.cf = r != 0; c.zf = lb < n; c.sf = la < n; c.of = r & 1;
++    return c;
++}
+diff --color -ruN a/runtime/kernel/memory/ps4_direct_mem.c b/runtime/kernel/memory/ps4_direct_mem.c
+--- a/runtime/kernel/memory/ps4_direct_mem.c
++++ b/runtime/kernel/memory/ps4_direct_mem.c
+@@ -1031,7 +1031,7 @@
+     GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
+     uint64_t vaddr = (uint64_t)addr;
+     if (proc->mem_base && vaddr + len <= proc->mem_size) {
+-#if defined(__APPLE__) || defined(__linux__)
++#if defined(__APPLE__) || defined(__linux__) || defined(__SWITCH__)
+         madvise(proc->mem_base + vaddr, len, MADV_DONTNEED);
+ #endif
+     }
+diff --color -ruN a/runtime/kernel/syscalls/ps4_syscalls.c b/runtime/kernel/syscalls/ps4_syscalls.c
+--- a/runtime/kernel/syscalls/ps4_syscalls.c
++++ b/runtime/kernel/syscalls/ps4_syscalls.c
+@@ -847,8 +847,10 @@
+   gst->st_size = (int64_t)st->st_size;
+   gst->st_blocks = (int64_t)st->st_blocks;
+   gst->st_blksize = (uint32_t)st->st_blksize;
++#ifndef __SWITCH__
+   gst->st_flags = (uint32_t)st->st_flags;
+   gst->st_gen = (uint32_t)st->st_gen;
++#endif
+   gst->st_lspare = 0;
+ }
+ 
+diff --color -ruN a/runtime/kernel/threading/ps4_threading.c b/runtime/kernel/threading/ps4_threading.c
+--- a/runtime/kernel/threading/ps4_threading.c
++++ b/runtime/kernel/threading/ps4_threading.c
+@@ -654,6 +654,8 @@
+ #if defined(__APPLE__)
+     pthread_setname_np(t->name);
+     guest_worker_apply_qos(t->name);
++#elif defined(__SWITCH__)
++    pthread_setname_np(t->name);
+ #elif defined(__linux__)
+     pthread_setname_np(t->host_thread, t->name);
+ #endif
+@@ -1668,3 +1670,18 @@
+ void ps4_stall_watchdog_arm(void) {}
+ void ps4_stall_watchdog_note_present(void) {}
+ #endif
++
++// Blocage : dernier service appelé par chaque fil du jeu, sans l'arrêter. rip porte le bit 62 quand il en est revenu.
++void portage_decrire_jeu(void) {
++  const int pris = pthread_mutex_trylock(&g_threads_mutex);
++  for (RecompThread *t = g_threads; t; t = t->next) {
++    GuestContext *c = t->ctx;
++    if (!c || !c->mem_base || !c->fs_base) continue;
++    GuestContext *r = *(GuestContext **)(c->mem_base + c->fs_base + RECOMP_TCB_CTX_SLOT);
++    if (!r) r = c;
++    printf("[blocage] %-20.20s id %llx %s service 0x%llx rdi %llx rsi %llx rdx %llx rsp %llx\n", t->name, (unsigned long long)t->thread_id,
++           r->rip >> 62 & 1 ? "revenu de" : "dans     ", (unsigned long long)(r->rip & ~(1ull << 62)), (unsigned long long)r->rdi, (unsigned long long)r->rsi,
++           (unsigned long long)r->rdx, (unsigned long long)r->rsp);
++  }
++  if (!pris) pthread_mutex_unlock(&g_threads_mutex);
++}
+diff --color -ruN a/runtime/modules/libSceAudioOut/ps4_audioout.c b/runtime/modules/libSceAudioOut/ps4_audioout.c
+--- a/runtime/modules/libSceAudioOut/ps4_audioout.c
++++ b/runtime/modules/libSceAudioOut/ps4_audioout.c
+@@ -777,6 +777,9 @@
+ // time start + n / 48000 s. The dump's writer thread flushes after each batch it
+ // writes, so a killed run keeps everything up to a period or two before the kill.
+ #define NULL_DEVICE_FRAMES 512
++#ifdef __SWITCH__
++bool portage_son(const float *stereo, uint32_t trames); // joue, et attend la place : c'est elle qui donne le rythme
++#endif
+ static uint64_t g_null_start_us;
+ static void *audio_null_device_main(void *arg) {
+   (void)arg;
+@@ -797,6 +800,15 @@
+     pthread_cond_broadcast(&g_audio_cond);
+     pthread_mutex_unlock(&g_audio_lock);
+     frames += NULL_DEVICE_FRAMES;
++#ifdef __SWITCH__
++    if (portage_son(buf, NULL_DEVICE_FRAMES)) {
++      pthread_mutex_lock(&g_audio_lock);
++      dump_log_pending(&log);
++      pthread_mutex_unlock(&g_audio_lock);
++      logbuf_flush(&log);
++      continue;
++    }
++#endif
+     uint64_t due = start + frames * 1000000ULL / AUDIO_RATE;
+     uint64_t now = get_time_micros();
+     if (due > now) {
+diff --color -ruN a/runtime/modules/libSceFiber/ps4_fiber.c b/runtime/modules/libSceFiber/ps4_fiber.c
+--- a/runtime/modules/libSceFiber/ps4_fiber.c
++++ b/runtime/modules/libSceFiber/ps4_fiber.c
+@@ -15,7 +15,13 @@
+ #define FIBER_MAGIC_START 0xDEF1649CU
+ #define FIBER_MAGIC_END 0xB37592A0U
+ #define FIBER_OPT_MAGIC 0xBB40E64DU
++#ifdef __SWITCH__
++#define FIBER_HOST_STACK_SIZE (256u * 1024u) // pas de mémoire à la demande pour les piles : plus de cent fibres
++#define ASM_NOM(n) ".hidden " #n "\n.global " #n "\n" #n ":\n"
++#else
+ #define FIBER_HOST_STACK_SIZE (8u * 1024u * 1024u)
++#define ASM_NOM(n) ".private_extern _" #n "\n_" #n ":\n"
++#endif
+ // Written to the lowest word of a fiber context; a switch away from a fiber whose word was
+ // overwritten reports a stack overflow (shadPS4 kFiberStackSignature).
+ #define FIBER_STACK_SIGNATURE 0x7149F2CA7149F2CAULL
+@@ -545,8 +551,7 @@
+ 
+ __asm__(".text\n"
+         ".p2align 4\n"
+-        ".private_extern _ps4_fiber_ctx_switch\n"
+-        "_ps4_fiber_ctx_switch:\n"
++        ASM_NOM(ps4_fiber_ctx_switch)
+         "  sub sp, sp, #160\n"
+         "  stp x19, x20, [sp, #0]\n"
+         "  stp x21, x22, [sp, #16]\n"
+@@ -574,8 +579,7 @@
+         "  add sp, sp, #160\n"
+         "  ret\n"
+         ".p2align 4\n"
+-        ".private_extern _ps4_fiber_co_trampoline\n"
+-        "_ps4_fiber_co_trampoline:\n"
++        ASM_NOM(ps4_fiber_co_trampoline)
+         "  mov x0, x19\n"
+         "  blr x20\n"
+         "  brk #0xf1\n");
+diff --color -ruN a/runtime/modules/libSceSaveDataDialog/ps4_savedata_dialog.c b/runtime/modules/libSceSaveDataDialog/ps4_savedata_dialog.c
+--- a/runtime/modules/libSceSaveDataDialog/ps4_savedata_dialog.c
++++ b/runtime/modules/libSceSaveDataDialog/ps4_savedata_dialog.c
+@@ -0,0 +1,721 @@
++// libSceSaveDataDialog: the system save data dialog (save slot list, system /
++// user messages, error codes, progress bar).
++//
++// Struct layouts, button/result semantics and system message texts follow
++// shadPS4 (core/libraries/save_data/dialog, GPL-2.0-or-later). The list and the
++// messages are shown as native macOS alerts on the host main thread while the
++// dialog stays RUNNING, so the game keeps rendering and polling
++// sceSaveDataDialogUpdateStatus as on the console. Non-interactive runs
++// (PS4_RECOMP_HEADLESS, or no terminal and not launched as an app bundle)
++// answer automatically; PS4_SAVEDATA_DIALOG=ui|auto forces either behavior and
++// PS4_SAVEDATA_DIALOG_PICK=first|new|latest|<dirName> selects the automatic
++// list answer (default: see sdd_auto_pick); a comma-separated sequence answers the
++// lists in the order they open (the last choice repeats), e.g. "new,gameUser0" for a
++// game that offers a save list before its load list.
++//
++// The common dialog rules follow shadPS4 savedatadialog.cpp: Initialize needs
++// sceCommonDialogInitialize and takes the common dialog slot (BUSY while another dialog holds
++// it), Terminate closes a running dialog and frees the slot, Close / ProgressBarInc /
++// ProgressBarSetValue need a RUNNING dialog. Dialogs that stay up until the game closes them
++// (progress bar, "Saving..." message, user message without buttons) are shown as a
++// non-modal panel; the progress bar mode adds a bar fed by the ProgressBar calls (percent).
++#include "ps4_savedata_dialog.h"
++#include "ps4_common_dialog.h"
++#include "ps4_savedata.h"
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++int ps4_host_choose_language(void); // libSceSystemService/ps4_settings.m
++
++#define SDD_DIRNAME_SIZE 32
++#define SDD_MAX_ITEMS 256
++
++// Guest structures (PS4 SysV layout).
++typedef struct SddItems {
++    int32_t userId;
++    int32_t _pad0;
++    uint64_t titleId;         // const OrbisSaveDataTitleId*
++    uint64_t dirName;         // const OrbisSaveDataDirName* (array)
++    uint32_t dirNameNum;
++    int32_t _pad1;
++    uint64_t newItem;         // const SaveDialogNewItem*
++    uint32_t focusPos;
++    int32_t _pad2;
++    uint64_t focusPosDirName; // const OrbisSaveDataDirName*
++    uint32_t itemStyle;
++    uint8_t _reserved[32];
++} SddItems;
++
++typedef struct SddNewItem {
++    uint64_t title;           // const char*
++    uint64_t iconBuf;
++    uint64_t iconSize;
++    uint8_t _reserved[32];
++} SddNewItem;
++
++typedef struct SddUserMsg {
++    uint32_t buttonType;
++    uint32_t msgType;
++    uint64_t msg;             // const char*
++    uint8_t _reserved[32];
++} SddUserMsg;
++
++typedef struct SddSystemMsg {
++    uint32_t msgType;
++    int32_t _pad0;
++    uint64_t value;
++    uint8_t _reserved[32];
++} SddSystemMsg;
++
++typedef struct SddProgressBar {
++    uint32_t barType;
++    int32_t _pad0;
++    uint64_t msg;             // const char*
++    uint32_t sysMsgType;
++    uint8_t _reserved[28];
++} SddProgressBar;
++
++enum { SDD_FOCUS_LISTHEAD = 0, SDD_FOCUS_LISTTAIL = 1, SDD_FOCUS_DATAHEAD = 2,
++       SDD_FOCUS_DATATAIL = 3, SDD_FOCUS_DATALATEST = 4, SDD_FOCUS_DATAOLDEST = 5,
++       SDD_FOCUS_DIRNAME = 6 };
++enum { SDD_BUTTON_INVALID = 0, SDD_BUTTON_OK = 1, SDD_BUTTON_YES = 1, SDD_BUTTON_NO = 2 };
++enum { SDD_BTN_OK = 0, SDD_BTN_YESNO = 1, SDD_BTN_NONE = 2, SDD_BTN_OKCANCEL = 3 };
++enum { SDD_PROGRESS_SYS_INVALID = 0, SDD_PROGRESS_SYS_PROGRESS = 1, SDD_PROGRESS_SYS_RESTORE = 2 };
++#define SDD_PROGRESS_BAR_TARGET_DEFAULT 0u
++enum { SDD_SYS_NODATA = 1, SDD_SYS_CONFIRM = 2, SDD_SYS_OVERWRITE = 3, SDD_SYS_NOSPACE = 4,
++       SDD_SYS_PROGRESS = 5, SDD_SYS_FILE_CORRUPTED = 6, SDD_SYS_FINISHED = 7,
++       SDD_SYS_NOSPACE_CONTINUABLE = 8, SDD_SYS_CORRUPTED_AND_DELETED = 10,
++       SDD_SYS_CORRUPTED_AND_CREATED = 11, SDD_SYS_CORRUPTED_AND_RESTORE = 13,
++       SDD_SYS_TOTAL_SIZE_EXCEEDED = 14 };
++
++#define SDD_SDK_450 0x4500000u // SDK 4.50: NO / plain OK stop mapping to USER_CANCELED
++
++typedef struct SddEntry {
++    char dir[SDD_DIRNAME_SIZE]; // "" = the "new saved data" item
++    bool is_new;
++    Ps4SaveDataParam param;
++    uint64_t bytes;
++} SddEntry;
++
++// Host copy of everything one open dialog needs (guest memory is not touched from the UI).
++typedef struct SddSpec {
++    OrbisSaveDataDialogMode mode;
++    OrbisSaveDataDialogType type;
++    bool back_enabled;
++    SddEntry *entries; // new item first, then the listed saves in the game's order
++    int entry_count;
++    int focus;         // initially selected entry
++    uint32_t focus_pos; // the game's OrbisSaveDataDialogFocusPos
++    int first_save;    // index of the first existing save, -1 if none
++    uint32_t sys_type;
++    uint64_t sys_value;
++    uint32_t user_btn;
++    char *msg;         // user message / progress text (UTF-8), may be NULL
++    uint32_t bar_sys_type; // progress bar system message, used when msg is NULL
++    uint32_t progress; // progress bar value, percent (ProgressBarInc / ProgressBarSetValue)
++    uint32_t error_code;
++} SddSpec;
++
++static pthread_mutex_t g_sdd_mutex = PTHREAD_MUTEX_INITIALIZER;
++static OrbisCommonDialogStatus g_sdd_status = ORBIS_COMMON_DIALOG_STATUS_NONE;
++static OrbisSaveDataDialogParam g_sdd_param;
++static OrbisSaveDataDialogResult g_sdd_result;
++static SddSpec g_sdd_spec;
++static uint64_t g_sdd_generation; // bumped on every Open/Close/Terminate
++static char g_sdd_sel_dir[SDD_DIRNAME_SIZE];
++static bool g_sdd_sel_has_param;
++static Ps4SaveDataParam g_sdd_sel_param;
++static uint32_t g_sdd_sdk_version;
++static uint64_t g_sdd_panel_gen;
++
++static bool sdd_russian(void) { return ps4_host_choose_language() == 8; }
++
++static bool sdd_interactive(void) {
++    static int cached = -1;
++    if (cached >= 0) return cached != 0;
++    bool ui;
++    const char *e = getenv("PS4_SAVEDATA_DIALOG");
++    if (e && strcmp(e, "ui") == 0) ui = true;
++    else if (e && strcmp(e, "auto") == 0) ui = false;
++    else if (getenv("PS4_RECOMP_HEADLESS")) ui = false;
++    else if (isatty(fileno(stdin)) || isatty(fileno(stdout))) ui = true;
++    // Started from Finder/Dock/open(1): no terminal, but a player in front of the window.
++    else ui = false;
++    cached = ui ? 1 : 0;
++    return ui;
++}
++
++static void sdd_spec_free(SddSpec *s) {
++    free(s->entries);
++    free(s->msg);
++    memset(s, 0, sizeof(*s));
++}
++
++static void *sdd_guest(const GuestContext *ctx, uint64_t gaddr, size_t bytes) {
++    if (!ctx || !ctx->mem_base || gaddr == 0) return NULL;
++    if (gaddr >= (uintptr_t)ctx->mem_base && gaddr - (uintptr_t)ctx->mem_base + bytes <= ctx->mem_size)
++        return (void *)gaddr;
++    if (gaddr < ctx->mem_size && bytes <= ctx->mem_size - gaddr) return ctx->mem_base + gaddr;
++    return NULL;
++}
++
++static char *sdd_guest_strdup(const GuestContext *ctx, uint64_t gaddr, size_t max) {
++    const char *s = (const char *)sdd_guest(ctx, gaddr, 1);
++    if (!s) return NULL;
++    size_t n = strnlen(s, max);
++    char *r = (char *)malloc(n + 1);
++    if (!r) return NULL;
++    memcpy(r, s, n);
++    r[n] = '\0';
++    return r;
++}
++
++static uint32_t sdd_read_sdk_version(const GuestContext *ctx) {
++    if (!ctx) return 0;
++    uint64_t pp = ctx->proc_param_addr;
++    if (!pp && ctx->process_ctx) pp = ctx->process_ctx->proc_param_addr;
++    // SceProcParam: u64 size; u32 magic; u32 entryCount; u64 sdkVersion; ...
++    const uint8_t *p = (const uint8_t *)sdd_guest(ctx, pp, 0x18);
++    if (!p || *(const uint64_t *)p < 0x18) return 0;
++    return *(const uint32_t *)(p + 0x10);
++}
++
++// Builds the host-side description of the dialog from the guest parameters.
++static void sdd_build_spec(const GuestContext *ctx, const OrbisSaveDataDialogParam *param, SddSpec *s) {
++    memset(s, 0, sizeof(*s));
++    s->mode = param->mode;
++    s->type = param->dispType;
++    s->first_save = -1;
++    s->back_enabled = true;
++    const uint32_t *opt = (const uint32_t *)sdd_guest(ctx, (uint64_t)param->optionParam, 4);
++    if (opt) s->back_enabled = (*opt == 0); // OptionBack: ENABLE = 0, DISABLE = 1
++
++    const SddItems *items = (const SddItems *)sdd_guest(ctx, (uint64_t)param->items, sizeof(SddItems));
++    if (items) {
++        uint32_t n = items->dirNameNum < SDD_MAX_ITEMS ? items->dirNameNum : SDD_MAX_ITEMS;
++        const char *names = (const char *)sdd_guest(ctx, items->dirName, (size_t)n * SDD_DIRNAME_SIZE);
++        if (!names) n = 0;
++        const SddNewItem *nitem = (const SddNewItem *)sdd_guest(ctx, items->newItem, sizeof(SddNewItem));
++        bool with_new = nitem && s->type == ORBIS_SAVE_DATA_DIALOG_TYPE_SAVE;
++        s->entries = (SddEntry *)calloc((size_t)n + 1, sizeof(SddEntry));
++        if (s->entries) {
++            if (with_new) {
++                SddEntry *e = &s->entries[s->entry_count++];
++                e->is_new = true;
++                char *title = sdd_guest_strdup(ctx, nitem->title, sizeof(e->param.title) - 1);
++                if (title) {
++                    snprintf(e->param.title, sizeof(e->param.title), "%s", title);
++                    free(title);
++                }
++            }
++            for (uint32_t i = 0; i < n; i++) {
++                char dir[SDD_DIRNAME_SIZE] = {0};
++                memcpy(dir, names + (size_t)i * SDD_DIRNAME_SIZE, SDD_DIRNAME_SIZE - 1);
++                if (!dir[0]) continue;
++                SddEntry *e = &s->entries[s->entry_count];
++                // Like the console, list only directories that exist.
++                if (!ps4_savedata_read_dir_info(items->userId, dir, &e->param, &e->bytes)) continue;
++                snprintf(e->dir, sizeof(e->dir), "%s", dir);
++                if (s->first_save < 0) s->first_save = s->entry_count;
++                s->entry_count++;
++            }
++        }
++        // Initial focus.
++        s->focus_pos = items->focusPos;
++        int last = s->entry_count - 1;
++        switch (items->focusPos) {
++        case SDD_FOCUS_LISTTAIL: s->focus = last; break;
++        case SDD_FOCUS_DATAHEAD: s->focus = s->first_save; break;
++        case SDD_FOCUS_DATATAIL: s->focus = s->first_save >= 0 ? last : -1; break;
++        case SDD_FOCUS_DATALATEST:
++        case SDD_FOCUS_DATAOLDEST: {
++            int best = -1;
++            for (int i = 0; i < s->entry_count; i++) {
++                if (s->entries[i].is_new) continue;
++                int64_t t = s->entries[i].param.mtime;
++                if (best < 0 || (items->focusPos == SDD_FOCUS_DATALATEST ? t > s->entries[best].param.mtime
++                                                                         : t < s->entries[best].param.mtime))
++                    best = i;
++            }
++            s->focus = best;
++            break;
++        }
++        case SDD_FOCUS_DIRNAME: {
++            s->focus = -1;
++            const char *fd = (const char *)sdd_guest(ctx, items->focusPosDirName, SDD_DIRNAME_SIZE);
++            for (int i = 0; fd && i < s->entry_count; i++) {
++                if (strncmp(s->entries[i].dir, fd, SDD_DIRNAME_SIZE - 1) == 0) s->focus = i;
++            }
++            break;
++        }
++        default: s->focus = 0; break;
++        }
++        if (s->focus < 0 || s->focus >= s->entry_count) s->focus = 0;
++    }
++
++    const SddSystemMsg *sys = (const SddSystemMsg *)sdd_guest(ctx, (uint64_t)param->sysMsgParam, sizeof(SddSystemMsg));
++    if (sys) {
++        s->sys_type = sys->msgType;
++        s->sys_value = sys->value;
++    }
++    const SddUserMsg *user = (const SddUserMsg *)sdd_guest(ctx, (uint64_t)param->userMsgParam, sizeof(SddUserMsg));
++    if (user) {
++        s->user_btn = user->buttonType;
++        s->msg = sdd_guest_strdup(ctx, user->msg, 4096);
++    }
++    const uint32_t *err = (const uint32_t *)sdd_guest(ctx, (uint64_t)param->errorCodeParam, 4);
++    if (err) s->error_code = *err;
++    const SddProgressBar *bar = (const SddProgressBar *)sdd_guest(ctx, (uint64_t)param->progressBarParam, sizeof(SddProgressBar));
++    if (bar && !s->msg) {
++        s->msg = sdd_guest_strdup(ctx, bar->msg, 4096);
++        s->bar_sys_type = bar->sysMsgType;
++    }
++}
++
++// True when the dialog has no confirming button and stays up until the game closes it
++// (progress bar, "Saving..." system message, user message without buttons).
++static bool sdd_waits_for_close(const SddSpec *s) {
++    switch (s->mode) {
++    case ORBIS_SAVE_DATA_DIALOG_MODE_PROGRESS_BAR: return true;
++    case ORBIS_SAVE_DATA_DIALOG_MODE_SYSTEM_MSG: return s->sys_type == SDD_SYS_PROGRESS;
++    case ORBIS_SAVE_DATA_DIALOG_MODE_USER_MSG: return s->user_btn == SDD_BTN_NONE;
++    default: return false;
++    }
++}
++
++// System messages whose OK button reports USER_CANCELED before SDK 4.50.
++static bool sdd_sys_returns_cancel(uint32_t t) {
++    return t == SDD_SYS_NODATA || t == SDD_SYS_NOSPACE || t == SDD_SYS_FILE_CORRUPTED ||
++           t == SDD_SYS_FINISHED || t == SDD_SYS_NOSPACE_CONTINUABLE;
++}
++
++static bool sdd_old_sdk(void) { return g_sdd_sdk_version != 0 && g_sdd_sdk_version < SDD_SDK_450; }
++
++// Completes the running dialog (caller holds g_sdd_mutex).
++static void sdd_finish_locked(OrbisCommonDialogResult r, int32_t button, int sel) {
++    g_sdd_result.mode = g_sdd_spec.mode;
++    g_sdd_result.result = r;
++    g_sdd_result.buttonId = button;
++    memset(g_sdd_sel_dir, 0, sizeof(g_sdd_sel_dir));
++    g_sdd_sel_has_param = false;
++    if (sel >= 0 && sel < g_sdd_spec.entry_count) {
++        const SddEntry *e = &g_sdd_spec.entries[sel];
++        snprintf(g_sdd_sel_dir, sizeof(g_sdd_sel_dir), "%s", e->dir);
++        if (!e->is_new) {
++            g_sdd_sel_param = e->param;
++            g_sdd_sel_has_param = true;
++        }
++    }
++    g_sdd_status = ORBIS_COMMON_DIALOG_STATUS_FINISHED;
++    fprintf(stderr, "[ps4-savedata-dialog] finished: mode=%d result=%d button=%d dir='%s'\n",
++            (int)g_sdd_result.mode, (int)r, (int)button, g_sdd_sel_dir);
++}
++
++// Answer of the affirmative (first) button, the second button or cancel, for every
++// mode except LIST.
++static void sdd_answer_locked(bool affirmative, bool cancel) {
++    const SddSpec *s = &g_sdd_spec;
++    int sel = s->first_save >= 0 ? s->first_save : -1; // non-list modes report the listed save
++    if (cancel) {
++        sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, SDD_BUTTON_INVALID, sel);
++        return;
++    }
++    bool old = sdd_old_sdk();
++    switch (s->mode) {
++    case ORBIS_SAVE_DATA_DIALOG_MODE_SYSTEM_MSG:
++        if (affirmative) {
++            if (sdd_sys_returns_cancel(s->sys_type) && old)
++                sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, SDD_BUTTON_INVALID, sel);
++            else
++                sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_YES, sel);
++        } else if (old) {
++            sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, SDD_BUTTON_INVALID, sel);
++        } else {
++            sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_NO, sel);
++        }
++        break;
++    case ORBIS_SAVE_DATA_DIALOG_MODE_USER_MSG:
++        if (s->user_btn == SDD_BTN_YESNO) {
++            if (affirmative) sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_YES, sel);
++            else if (old) sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, SDD_BUTTON_INVALID, sel);
++            else sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_NO, sel);
++        } else if (s->user_btn == SDD_BTN_OK && old) {
++            sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, SDD_BUTTON_INVALID, sel);
++        } else {
++            sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_OK, sel);
++        }
++        break;
++    case ORBIS_SAVE_DATA_DIALOG_MODE_ERROR_CODE:
++        if (old) sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, SDD_BUTTON_INVALID, sel);
++        else sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_OK, sel);
++        break;
++    default:
++        sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_OK, sel);
++        break;
++    }
++}
++
++static uint32_t g_sdd_lists_answered; // automatically answered list dialogs (index into the PICK sequence)
++
++// Copies the PICK choice for the list dialog number `index` (0-based) into out ("" = none).
++// Every automatically answered list consumes one entry, an empty list (no saves, answered
++// with a cancel) too. Entries are taken verbatim: no whitespace is trimmed, so "new, x" names
++// the directory " x"; an empty entry ("new,,x") means the default answer.
++static void sdd_pick_choice(uint32_t index, char *out, size_t out_size) {
++    out[0] = '\0';
++    const char *seq = getenv("PS4_SAVEDATA_DIALOG_PICK");
++    if (!seq) return;
++    const char *item = seq;
++    for (uint32_t i = 0; i < index; i++) {
++        const char *comma = strchr(item, ',');
++        if (!comma) break; // past the end: the last choice repeats
++        item = comma + 1;
++    }
++    size_t n = strcspn(item, ",");
++    if (n >= out_size) n = out_size - 1;
++    memcpy(out, item, n);
++    out[n] = '\0';
++}
++
++// Automatic list answer for non-interactive runs. Without PS4_SAVEDATA_DIALOG_PICK it
++// never destroys existing data: a save list takes the "new saved data" item when offered
++// (else the first save), a load list the save the game focused (what X confirms on the
++// console, e.g. the latest save for FOCUS_DATALATEST), and a delete list is canceled.
++static int sdd_auto_pick(const SddSpec *s) {
++    char choice[SDD_DIRNAME_SIZE + 8];
++    sdd_pick_choice(g_sdd_lists_answered++, choice, sizeof(choice));
++    if (s->entry_count == 0) return -1;
++    const char *pick = choice;
++    if (!*pick) {
++        if (s->type == ORBIS_SAVE_DATA_DIALOG_TYPE_DELETE) return -1;
++        if (s->type == ORBIS_SAVE_DATA_DIALOG_TYPE_SAVE && s->entries[0].is_new) return 0;
++        if (s->type == ORBIS_SAVE_DATA_DIALOG_TYPE_LOAD && !s->entries[s->focus].is_new) return s->focus;
++        return s->first_save >= 0 ? s->first_save : 0;
++    }
++    if (strcmp(pick, "new") == 0) {
++        return s->entries[0].is_new ? 0 : s->first_save;
++    }
++    if (strcmp(pick, "latest") == 0) {
++        int best = -1;
++        for (int i = 0; i < s->entry_count; i++) {
++            if (!s->entries[i].is_new && (best < 0 || s->entries[i].param.mtime > s->entries[best].param.mtime))
++                best = i;
++        }
++        return best >= 0 ? best : 0;
++    }
++    if (strcmp(pick, "first") != 0) {
++        for (int i = 0; i < s->entry_count; i++) {
++            if (strcmp(s->entries[i].dir, pick) == 0) return i;
++        }
++    }
++    return s->first_save >= 0 ? s->first_save : 0;
++}
++
++//----------------------------------------------------------------------------
++// Native UI (host main thread)
++//----------------------------------------------------------------------------
++
++static void sdd_show_ui_main(uint64_t gen) { (void)gen; }
++static void sdd_show_panel_main(uint64_t gen) { (void)gen; }
++static void sdd_update_panel_main(uint64_t gen, uint32_t progress) { (void)gen; (void)progress; }
++static void sdd_dismiss_ui_main(void) {}
++
++int32_t sceSaveDataDialogInitialize(void) {
++    if (!ps4_common_dialog_system_initialized()) return ORBIS_COMMON_DIALOG_ERROR_NOT_SYSTEM_INITIALIZED;
++    pthread_mutex_lock(&g_sdd_mutex);
++    int32_t rc = 0;
++    if (g_sdd_status != ORBIS_COMMON_DIALOG_STATUS_NONE) {
++        rc = ORBIS_COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
++    } else if (!ps4_common_dialog_acquire()) {
++        rc = ORBIS_COMMON_DIALOG_ERROR_BUSY;
++    } else {
++        g_sdd_status = ORBIS_COMMON_DIALOG_STATUS_INITIALIZED;
++        memset(&g_sdd_result, 0, sizeof(g_sdd_result));
++        memset(&g_sdd_param, 0, sizeof(g_sdd_param));
++    }
++    pthread_mutex_unlock(&g_sdd_mutex);
++    return rc;
++}
++
++static int32_t sdd_open(const GuestContext *ctx, const OrbisSaveDataDialogParam *param) {
++    pthread_mutex_lock(&g_sdd_mutex);
++    const bool openable = g_sdd_status == ORBIS_COMMON_DIALOG_STATUS_INITIALIZED ||
++                          g_sdd_status == ORBIS_COMMON_DIALOG_STATUS_FINISHED;
++    pthread_mutex_unlock(&g_sdd_mutex);
++    if (!openable) {
++        return ORBIS_COMMON_DIALOG_ERROR_INVALID_STATE;
++    }
++    if (!param) {
++        return ORBIS_COMMON_DIALOG_ERROR_ARG_NULL;
++    }
++    if (param->mode < ORBIS_SAVE_DATA_DIALOG_MODE_LIST || param->mode > ORBIS_SAVE_DATA_DIALOG_MODE_PROGRESS_BAR) {
++        return ORBIS_COMMON_DIALOG_ERROR_PARAM_INVALID;
++    }
++    SddSpec spec;
++    sdd_build_spec(ctx, param, &spec);
++
++    pthread_mutex_lock(&g_sdd_mutex);
++    if (g_sdd_status != ORBIS_COMMON_DIALOG_STATUS_INITIALIZED &&
++        g_sdd_status != ORBIS_COMMON_DIALOG_STATUS_FINISHED) {
++        pthread_mutex_unlock(&g_sdd_mutex);
++        sdd_spec_free(&spec);
++        return ORBIS_COMMON_DIALOG_ERROR_INVALID_STATE;
++    }
++    if (!g_sdd_sdk_version) g_sdd_sdk_version = sdd_read_sdk_version(ctx);
++    sdd_spec_free(&g_sdd_spec);
++    g_sdd_spec = spec;
++    g_sdd_param = *param;
++    memset(&g_sdd_result, 0, sizeof(g_sdd_result));
++    g_sdd_result.mode = param->mode;
++    memset(g_sdd_sel_dir, 0, sizeof(g_sdd_sel_dir));
++    g_sdd_sel_has_param = false;
++    g_sdd_status = ORBIS_COMMON_DIALOG_STATUS_RUNNING;
++    uint64_t gen = ++g_sdd_generation;
++    bool until_close = sdd_waits_for_close(&spec);
++    bool ui = sdd_interactive();
++
++    fprintf(stderr, "[ps4-savedata-dialog] Open: mode=%d dispType=%d entries=%d focus=%d(pos %u) sys=%u user_btn=%u err=0x%x sdk=0x%x %s\n",
++            (int)param->mode, (int)param->dispType, spec.entry_count, spec.focus, spec.focus_pos, spec.sys_type, spec.user_btn,
++            spec.error_code, g_sdd_sdk_version, until_close ? (ui ? "(panel until close)" : "(until close)") : ui ? "(ui)" : "(auto)");
++    if (spec.msg) {
++        // The question an automatic answer replies to, on one line.
++        fprintf(stderr, "[ps4-savedata-dialog]   msg: \"");
++        for (const char *c = spec.msg; *c; c++) fputc(*c == '\n' || *c == '\r' ? ' ' : *c, stderr);
++        fprintf(stderr, "\"\n");
++    }
++    for (int i = 0; i < spec.entry_count; i++) {
++        fprintf(stderr, "[ps4-savedata-dialog]   [%d] %s '%s' | %s | %s\n", i,
++                spec.entries[i].is_new ? "new" : "dir", spec.entries[i].dir,
++                spec.entries[i].is_new ? spec.entries[i].param.title : spec.entries[i].param.subTitle,
++                spec.entries[i].param.detail);
++    }
++    pthread_mutex_unlock(&g_sdd_mutex);
++
++    if (ui && until_close) {
++        sdd_show_panel_main(gen);
++    } else if (ui) {
++        sdd_show_ui_main(gen);
++    }
++    return 0;
++}
++
++int32_t sceSaveDataDialogOpen(const OrbisSaveDataDialogParam *param) {
++    return sdd_open(NULL, param);
++}
++
++OrbisCommonDialogStatus sceSaveDataDialogGetStatus(void) {
++    pthread_mutex_lock(&g_sdd_mutex);
++    OrbisCommonDialogStatus st = g_sdd_status;
++    pthread_mutex_unlock(&g_sdd_mutex);
++    return st;
++}
++
++OrbisCommonDialogStatus sceSaveDataDialogUpdateStatus(void) {
++    pthread_mutex_lock(&g_sdd_mutex);
++    if (g_sdd_status == ORBIS_COMMON_DIALOG_STATUS_RUNNING && !sdd_waits_for_close(&g_sdd_spec) &&
++        !sdd_interactive()) {
++        // Automatic answer: the picked list entry, or the affirmative button.
++        if (g_sdd_spec.mode == ORBIS_SAVE_DATA_DIALOG_MODE_LIST) {
++            int sel = sdd_auto_pick(&g_sdd_spec);
++            if (sel >= 0)
++                sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_INVALID, sel);
++            else
++                sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, SDD_BUTTON_INVALID, -1);
++        } else {
++            sdd_answer_locked(true, false);
++        }
++    }
++    OrbisCommonDialogStatus st = g_sdd_status;
++    pthread_mutex_unlock(&g_sdd_mutex);
++    return st;
++}
++
++static int32_t sdd_get_result(const GuestContext *ctx, OrbisSaveDataDialogResult *result) {
++    pthread_mutex_lock(&g_sdd_mutex);
++    if (g_sdd_status != ORBIS_COMMON_DIALOG_STATUS_FINISHED) {
++        pthread_mutex_unlock(&g_sdd_mutex);
++        return ORBIS_COMMON_DIALOG_ERROR_NOT_FINISHED;
++    }
++    if (!result) {
++        pthread_mutex_unlock(&g_sdd_mutex);
++        return ORBIS_COMMON_DIALOG_ERROR_ARG_NULL;
++    }
++    // dirName/param are guest pointers to caller-owned buffers: write through them,
++    // never replace them.
++    result->mode = g_sdd_result.mode;
++    result->result = g_sdd_result.result;
++    result->buttonId = g_sdd_result.buttonId;
++    result->userData = g_sdd_param.userData;
++    if (ctx) {
++        char *dir = (char *)sdd_guest(ctx, (uint64_t)result->dirName, SDD_DIRNAME_SIZE);
++        // The list reports the chosen entry ("" = new saved data / canceled); other modes
++        // report the save they were opened for, when there was one.
++        if (dir && (g_sdd_result.mode == ORBIS_SAVE_DATA_DIALOG_MODE_LIST || g_sdd_sel_dir[0])) {
++            memcpy(dir, g_sdd_sel_dir, SDD_DIRNAME_SIZE);
++        }
++        Ps4SaveDataParam *p = (Ps4SaveDataParam *)sdd_guest(ctx, (uint64_t)result->param, sizeof(Ps4SaveDataParam));
++        if (p && g_sdd_sel_has_param) *p = g_sdd_sel_param;
++    }
++    pthread_mutex_unlock(&g_sdd_mutex);
++    return 0;
++}
++
++int32_t sceSaveDataDialogGetResult(OrbisSaveDataDialogResult *result) {
++    return sdd_get_result(NULL, result);
++}
++
++// Finishes a running dialog as closed by the application: OK, no button, the listed save for
++// the non-list modes (shadPS4 SaveDialogUi::Finish(ButtonId::INVALID)). Caller holds
++// g_sdd_mutex. Returns whether a dialog was running.
++static bool sdd_close_locked(void) {
++    if (g_sdd_status != ORBIS_COMMON_DIALOG_STATUS_RUNNING) return false;
++    g_sdd_generation++;
++    int sel = g_sdd_spec.mode != ORBIS_SAVE_DATA_DIALOG_MODE_LIST && g_sdd_spec.first_save >= 0
++                  ? g_sdd_spec.first_save : -1;
++    sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_INVALID, sel);
++    return true;
++}
++
++int32_t sceSaveDataDialogTerminate(void) {
++    pthread_mutex_lock(&g_sdd_mutex);
++    const bool was_running = sdd_close_locked();
++    int32_t rc = 0;
++    if (g_sdd_status == ORBIS_COMMON_DIALOG_STATUS_NONE) {
++        rc = ORBIS_COMMON_DIALOG_ERROR_NOT_INITIALIZED;
++    } else {
++        g_sdd_status = ORBIS_COMMON_DIALOG_STATUS_NONE;
++        g_sdd_generation++;
++        memset(&g_sdd_result, 0, sizeof(g_sdd_result));
++        memset(&g_sdd_param, 0, sizeof(g_sdd_param));
++        sdd_spec_free(&g_sdd_spec);
++    }
++    pthread_mutex_unlock(&g_sdd_mutex);
++    if (was_running) sdd_dismiss_ui_main();
++    if (rc == 0) ps4_common_dialog_release();
++    return rc;
++}
++
++// sceSaveDataDialogClose(const OrbisSaveDataDialogCloseParam *param): force-finishes a
++// running dialog (games use it to dismiss progress bars once the operation is done).
++int32_t sceSaveDataDialogClose(const void *param) {
++    (void)param;
++    pthread_mutex_lock(&g_sdd_mutex);
++    const bool was_running = sdd_close_locked();
++    pthread_mutex_unlock(&g_sdd_mutex);
++    if (!was_running) return ORBIS_COMMON_DIALOG_ERROR_NOT_RUNNING;
++    sdd_dismiss_ui_main();
++    return 0;
++}
++
++// Returns 1 (true): the host can always display the dialog immediately.
++int32_t sceSaveDataDialogIsReadyToDisplay(void) {
++    return 1;
++}
++
++// The checks the progress bar calls share; on success g_sdd_mutex stays held.
++static int32_t sdd_lock_progress_bar(uint32_t target) {
++    pthread_mutex_lock(&g_sdd_mutex);
++    int32_t rc = 0;
++    if (g_sdd_status != ORBIS_COMMON_DIALOG_STATUS_RUNNING) {
++        rc = ORBIS_COMMON_DIALOG_ERROR_NOT_RUNNING;
++    } else if (g_sdd_spec.mode != ORBIS_SAVE_DATA_DIALOG_MODE_PROGRESS_BAR) {
++        rc = ORBIS_COMMON_DIALOG_ERROR_NOT_SUPPORTED;
++    } else if (target != SDD_PROGRESS_BAR_TARGET_DEFAULT) {
++        rc = ORBIS_COMMON_DIALOG_ERROR_PARAM_INVALID;
++    }
++    if (rc != 0) pthread_mutex_unlock(&g_sdd_mutex);
++    return rc;
++}
++
++// Hands the new value to the panel and releases g_sdd_mutex.
++static void sdd_unlock_progress_bar(void) {
++    const uint64_t gen = g_sdd_generation;
++    const uint32_t progress = g_sdd_spec.progress;
++    pthread_mutex_unlock(&g_sdd_mutex);
++    if (sdd_interactive()) sdd_update_panel_main(gen, progress);
++}
++
++int32_t sceSaveDataDialogProgressBarInc(uint32_t target, uint32_t delta) {
++    const int32_t rc = sdd_lock_progress_bar(target);
++    if (rc != 0) return rc;
++    g_sdd_spec.progress += delta;
++    sdd_unlock_progress_bar();
++    return 0;
++}
++
++int32_t sceSaveDataDialogProgressBarSetValue(uint32_t target, uint32_t rate) {
++    const int32_t rc = sdd_lock_progress_bar(target);
++    if (rc != 0) return rc;
++    g_sdd_spec.progress = rate;
++    sdd_unlock_progress_bar();
++    return 0;
++}
++
++uint32_t ps4_savedata_dialog_progress(void) {
++    pthread_mutex_lock(&g_sdd_mutex);
++    const uint32_t v = g_sdd_spec.progress;
++    pthread_mutex_unlock(&g_sdd_mutex);
++    return v;
++}
++
++//----------------------------------------------------------------------------
++// Shims
++//----------------------------------------------------------------------------
++
++void shim_sceSaveDataDialogInitialize(GuestContext *ctx) {
++    ctx->rax = (uint64_t)sceSaveDataDialogInitialize();
++    SHIM_RETURN();
++}
++
++void shim_sceSaveDataDialogOpen(GuestContext *ctx) {
++    const OrbisSaveDataDialogParam *param =
++        (const OrbisSaveDataDialogParam *)sdd_guest(ctx, ctx->rdi, sizeof(OrbisSaveDataDialogParam));
++    ctx->rax = (uint64_t)(int64_t)sdd_open(ctx, param);
++    SHIM_RETURN();
++}
++
++void shim_sceSaveDataDialogUpdateStatus(GuestContext *ctx) {
++    ctx->rax = (uint64_t)sceSaveDataDialogUpdateStatus();
++    SHIM_RETURN();
++}
++
++void shim_sceSaveDataDialogGetStatus(GuestContext *ctx) {
++    ctx->rax = (uint64_t)sceSaveDataDialogGetStatus();
++    SHIM_RETURN();
++}
++
++void shim_sceSaveDataDialogGetResult(GuestContext *ctx) {
++    OrbisSaveDataDialogResult *res =
++        (OrbisSaveDataDialogResult *)sdd_guest(ctx, ctx->rdi, sizeof(OrbisSaveDataDialogResult));
++    ctx->rax = (uint64_t)(int64_t)sdd_get_result(ctx, res);
++    SHIM_RETURN();
++}
++
++void shim_sceSaveDataDialogTerminate(GuestContext *ctx) {
++    ctx->rax = (uint64_t)sceSaveDataDialogTerminate();
++    SHIM_RETURN();
++}
++
++void shim_sceSaveDataDialogClose(GuestContext *ctx) {
++    ctx->rax = (uint64_t)(int64_t)sceSaveDataDialogClose(sdd_guest(ctx, ctx->rdi, 1));
++    SHIM_RETURN();
++}
++
++void shim_sceSaveDataDialogIsReadyToDisplay(GuestContext *ctx) {
++    ctx->rax = (uint64_t)(int64_t)sceSaveDataDialogIsReadyToDisplay();
++    SHIM_RETURN();
++}
++
++void shim_sceSaveDataDialogProgressBarSetValue(GuestContext *ctx) {
++    ctx->rax = (uint64_t)(int64_t)sceSaveDataDialogProgressBarSetValue((uint32_t)ctx->rdi, (uint32_t)ctx->rsi);
++    SHIM_RETURN();
++}
++
++void shim_sceSaveDataDialogProgressBarInc(GuestContext *ctx) {
++    ctx->rax = (uint64_t)(int64_t)sceSaveDataDialogProgressBarInc((uint32_t)ctx->rdi, (uint32_t)ctx->rsi);
++    SHIM_RETURN();
++}
+diff --color -ruN a/runtime/modules/libSceVideoOut/ps4_vblank_clock.c b/runtime/modules/libSceVideoOut/ps4_vblank_clock.c
+--- a/runtime/modules/libSceVideoOut/ps4_vblank_clock.c
++++ b/runtime/modules/libSceVideoOut/ps4_vblank_clock.c
+@@ -37,6 +37,10 @@
+     while (mach_absolute_time() < deadline) mach_wait_until(deadline);
+ }
+ 
++#ifdef __SWITCH__
++int portage_priorite(int p);
++bool ps4_vblank_thread_realtime(void) { return portage_priorite(0x2b) == 0; }
++#else
+ bool ps4_vblank_thread_realtime(void) {
+     const mach_timebase_info_data_t tb = timebase();
+     const uint64_t period_ns = 1000000000ull / PS4_VBLANK_HZ;
+@@ -51,3 +55,4 @@
+     return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                              (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
+ }
++#endif

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /* Interface entre le moteur traduit et la bibliothèque de rendu.
  *
  * Les adresses `uint64_t` sont celles du jeu : l'octet A du jeu se lit à
@@ -31,6 +32,9 @@ typedef struct {
     void (*interruption)(uint32_t numero);
     /* Une ligne dans le journal du port, sans fin de ligne. */
     void (*journal)(const char *ligne);
+    /* Cœur du fil de rendu sur Switch. Les fils du jeu vont sur les cœurs 0 à 2, le
+     * son sur le 3 quand le système l'autorise. */
+    int coeur;
 } RenduConfig;
 
 /* Zéro si tout va bien. Appelé avant le premier fil du jeu. */
@@ -41,9 +45,8 @@ void rendu_fin(void);
  * que lorsque le GPU ne l'utilise plus et qu'aucun `dkMemBlock` ne la couvre. */
 void rendu_memoire_retiree(uint64_t adresse, uint64_t taille);
 
-/* Le processeur a écrit dans la plage par un service du système (lecture de
- * fichier, copie, mise à zéro). Les écritures du code du jeu ne sont pas
- * signalées. */
+/* Le système a écrit dans la plage : lecture de fichier, image vidéo, police. Les
+ * écritures du code du jeu, memcpy et memset compris, ne sont pas signalées. */
 void rendu_memoire_ecrite(uint64_t adresse, uint64_t taille);
 
 /* Un appel à sceGnmSubmitCommandBuffers : `nombre` paires de tampons DCB et CCB,

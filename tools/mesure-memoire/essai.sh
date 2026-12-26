@@ -5,7 +5,7 @@
 set -u
 ici=$(cd "$(dirname "$0")" && pwd)
 app=$1; ps4=$2; out=$3; poke=$4; shift 4
-verrou=$ps4/verrou-jeu; pid=
+. "$ici/verrou.sh"; pid=
 pad() { for c in "$@"; do echo "$c" >> "$out/pad.txt"; done; }
 X="p 4000 100"; BAS="p 40 80"; GAUCHE="p 80 80"; CARRE="p 8000 100"
 # Sous 40 images/s, un appui tombe entre deux images et le menu se perd : attendre avant d'y toucher.
@@ -16,10 +16,10 @@ vitesse() {
     [ -n "$dit" ] || echo "jeu ralenti, attente ($1)"; dit=1; sleep 10; vivant "$1"
   done
 }
-until mkdir "$verrou" 2>/dev/null; do sleep 5; done
-fin() { [ -n "$pid" ] && kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null; rmdir "$verrou"; }
+fin() { [ -n "$pid" ] && kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null; rendre_verrou; }
 trap fin EXIT
-trap 'exit 1' INT TERM
+trap 'exit 1' INT TERM HUP
+prendre_verrou "$ps4" "${ATTENTE_VERROU:-86400}" || exit 1
 mkdir -p "$out"; rm -rf "$out/data" "$out/captures"; cp -R "$ps4/profil" "$out/data"
 [ "$poke" = - ] || export PS4_POKE=$poke
 vivant() { kill -0 "$pid" 2>/dev/null || { echo "ARRÊT du jeu : $1"; tail -5 "$out/jeu.log" | cut -c1-300; pid=; exit 1; }; }

@@ -10,7 +10,7 @@ compilateur du jeu suit :
   - rdi, rsi, rdx, rcx, r8, r9, rax et xmm0-7 portent des arguments ; rax, rdx, xmm0 et xmm1 des résultats ;
   - les autres registres sauvés par l'appelant et les drapeaux ne survivent pas à un appel ; rsp revient à +8 ;
   - rbx, rbp et r12-r15 sont rendus intacts : leur valeur d'entrée ne sert qu'à être sauvée, elle n'est plus écrite.
-L'adresse de retour n'est plus écrite sur la pile du jeu, et les compteurs de préemption d'OlympusPort (coroutines de
+L'adresse de retour n'est plus écrite sur la pile du jeu, sauf par une fonction qui lit la sienne, et les compteurs de préemption d'OlympusPort (coroutines de
 God of War III) disparaissent, ceux des boucles compris : The Last of Us a ses propres fibres et de vrais threads, et
 ses attentes actives passent par PAUSE, le seul point que PS4Recomp surveille.
 --preuve : garde l'adresse de retour et écrit une marque à la place de chaque registre sauvé. Le banc change la marque et
@@ -44,6 +44,8 @@ UN_ECR = re.compile(r'ctx->(\w+) = [RF]_\w+;|xv_ctx_st\(&ctx->vec\[(\d+)\], V\d+
 UN_LEC = re.compile(r'[RF]_\w+ = ctx->(\w+);|(V\d+) = xv_ctx_ld')
 RESTE = re.compile(r'ctx->(?:' + CHAMP + r')\b|ctx->vec|xv_ctx_|x64_dispatch|x64_unimpl|X64_CALL|\bfi_|\breturn;')
 ADRESSE_RETOUR = re.compile(r'^(\s*)R_rsp -= 8; \*\(uint64_t\*\)X64_HOTE\(R_rsp\) = IMG \+ 0x[0-9a-f]+ULL;$', re.M)
+LIT_RETOUR = re.compile(r'(?<!= )\*\(uint64_t\*\)\(X64_ADDR\(R_rbp \+ 0x8ULL,|= \(uint64_t\)\(\*\(uint64_t\*\)\(X64_ADDR\(R_rbp \+ 0x8ULL,')
+DEF_LIGNE = re.compile(r'^\S.*\(X64Ctx \*ctx.*\{$')
 EMPILE = re.compile(r'^(\s*)\{ uint64_t v = R_(rbx|rbp|r12|r13|r14|r15); R_rsp -= 8; \*\(uint64_t\*\)X64_HOTE\(R_rsp\) = v; \}$')
 
 champs = lambda t: {m[1] or f'V{m[2]}' for m in UN_ECR.finditer(t)}  # noqa: E731
@@ -167,6 +169,51 @@ def propager(k, s, entree, file):
     if n != entree[k]:
         entree[k] = n
         file.append(k)
+
+
+ECRIT_MEM = re.compile(r'^\s*(?:\{ )?(?:[^=]*; )?\*\(\w+ ?\*\)(?:\(uintptr_t\))?\(?X64_(?:ADDR|HOTE)\(')
+AGIT = ('xv_st(', 'memcpy', 'memset', 'memmove', '__atomic_', 'x64_cas', '(ctx', '= v;')
+
+
+def attentes(t, st):
+    """Le compilateur ignore que d'autres fils changent la mémoire : d'une boucle qui ne fait que lire, il sort la lecture, et
+    un verrou du jeu attendu sans PAUSE ne finit jamais. Une telle boucle relit à chaque tour (X64_RELIRE) ; si ses
+    adresses ne changent pas, c'est une attente, et elle passe la main comme sur PAUSE (X64_ATTENDRE)."""
+    L, place = t.split('\n'), {}
+    for i, l in enumerate(L):
+        m = ETI.match(l)
+        if m:
+            place[m[1]] = i
+        elif DEF_LIGNE.match(l):
+            place = {}
+        if 'x64_spin_yield' not in l:
+            # retour en arrière d'une boucle qui contient un appel : le chemin sans appel peut attendre lui aussi
+            if 'goto L_' in l:
+                L[i] = ALLER.sub(lambda m: ('X64_RELIRE(); ' if m[1] in place else '') + m[0], l)
+                if L[i] != l and re.match(r'\s*(if \(.*\)|else) X64_RELIRE\(\); goto L_0x[0-9a-f]+;$', L[i]):
+                    L[i] = re.sub(r'X64_RELIRE\(\); (goto L_0x[0-9a-f]+;)$', r'{ X64_RELIRE(); \1 }', L[i])
+            continue
+        cible = ALLER.search(l)
+        d = place.get(cible[1]) if cible else None
+        r = ''
+        if d is not None and i - d > 1500:  # trop long pour une attente : une barrière du compilateur ne coûte rien
+            r = 'X64_RELIRE(); '
+        elif d is not None:
+            corps = L[d:i]
+            if not any(any(x in c for x in AGIT) or ECRIT_MEM.match(c) for c in corps):
+                ecrits, lus = set(), []
+                for c in corps:
+                    ecrits |= {m[1] for m in re.finditer(r'(R_\w+) = ', c)}
+                    if 'X64_ADDR(' in c:
+                        lus += [set(re.findall(r'R_\w+', c[m.start():c.find(', 0x', m.start())])) for m in re.finditer(r'X64_ADDR\(', c)]
+                attente = bool(lus) and not any(x & ecrits for x in lus)
+                # aucune lecture, aucun appel : le jeu s'arrête là exprès, après une assertion
+                r = 'X64_ATTENDRE(ctx); ' if attente else 'X64_RELIRE(); ' if lus else 'X64_FIGE(); '
+                st['attentes' if attente else 'boucles de lecture' if lus else 'boucles sans lecture'] += 1
+            else:
+                r = 'X64_RELIRE(); '
+        L[i] = BOUCLE.sub(r, l)
+    return '\n'.join(L)
 
 
 def main():
@@ -303,7 +350,12 @@ def main():
             if k is not None:
                 L[k] = '    ' + ''.join(ecrire(x, local(x)) for x in sorted((champs(f.fin) | f.relayes) - PRESERVES) if x != 'rsp' and x not in f.rendus) + rendre(f, {x: local(x) if x in f.locaux else '0' for x in f.rendus})
         t = '\n'.join(L)
-        return t if preuve else ADRESSE_RETOUR.sub(r'\1R_rsp -= 8;', t)
+        if not preuve:
+            t = ADRESSE_RETOUR.sub(r'\1R_rsp -= 8;', t)
+            if LIT_RETOUR.search(t):  # __builtin_return_address : une adresse de code suffit, la sienne
+                st['adresse de retour lue'] += 1
+                t = re.sub(rf'^(L_{f.nom}:\n)', rf'\1    *(uint64_t*)X64_HOTE(R_rsp) = {f.nom}ULL;\n', t, count=1, flags=re.M)
+        return t
 
     def enveloppe(f):
         a = ''.join(', ' + lire(x) for x in f.params)
@@ -329,7 +381,7 @@ def main():
     for p, t in textes.items():
         if p.name.startswith('game_') and p.suffix == '.c':
             t = DEF.sub(une, t)
-            t = BOUCLE.sub('', t).replace('    uint32_t spin_n = 0x1000; /* scripts/spin_local.py */\n', '')
+            t = attentes(t, st).replace('    uint32_t spin_n = 0x1000; /* scripts/spin_local.py */\n', '')
             t = re.sub(r'X64_CALL_DIRECT\(ctx, 0x[0-9a-f]+ULL, (f_0x[0-9a-f]+)\)', r'\1(ctx)', t)
         if p.name == 'game_funcs.h':
             t = t.replace('#pragma once\n', '#pragma once\ntypedef struct { uint64_t a, d; } X64Paire;\nextern uint64_t banc_marque;\n') + decl

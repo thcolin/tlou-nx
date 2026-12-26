@@ -4,7 +4,7 @@ $(error DEVKITPRO absent : export DEVKITPRO=/opt/devkitpro)
 endif
 include $(DEVKITPRO)/libnx/switch_rules
 APP_TITLE := Banc processeur TLOU
-APP_AUTHOR := thcolin
+APP_AUTHOR := tlou-nx
 APP_VERSION := 2
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS := -g -Wall -O2 $(ARCH) -D__SWITCH__ -Iinclude -I. -I$(LIBNX)/include

@@ -5,8 +5,19 @@
 #include "x64ctx.h"
 // L'horloge est lue, pour son coût, mais la valeur est fixe : les captures doivent se rejouer à l'identique.
 // cntfrq_el0 : même prix que le compteur, et permis partout (Horizon interdit cntvct_el0, Linux cntpct_el0).
+#ifndef PORTAGE
 #define COMPTEUR "cntfrq_el0"
 static inline uint64_t x64_tsc(void) { uint64_t t; __asm__ volatile("mrs %0, " COMPTEUR : "=r"(t)); return (t & 0) + 0x4000000000ull; }
+static inline void x64_pause(X64Ctx *ctx) { (void)ctx; }
+#endif
+// Boucles du jeu qui ne font que lire (appels.py) : relire à chaque tour, et céder la main quand c'est une attente.
+#if defined(PORTAGE) && defined(__ELF__) // l'adresse est gardée pour controle.py : cette boucle relit bien la mémoire
+#define X64_RELIRE() __asm__ volatile("1:.pushsection .portage_relire,\"awR\";.quad 1b;.popsection" ::: "memory")
+#else
+#define X64_RELIRE() __asm__ volatile("" ::: "memory")
+#endif
+#define X64_FIGE() X64_RELIRE()
+#define X64_ATTENDRE(ctx) do { X64_RELIRE(); x64_pause(ctx); } while (0)
 static inline float xv_demi(uint16_t h) { float r; __asm__("fcvt %s0, %h1" : "=w"(r) : "w"(h)); return r; }
 // 1/sqrt et 1/x exacts : ce qu'OlympusPort calculait dans les fonctions en 256 bits, ailleurs c'est l'estimation de
 // l'ARM affinée d'un pas, comme PS4Recomp. Seulement pour preuve.py.

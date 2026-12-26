@@ -62,3 +62,21 @@ Même programme, console en portable, branchée en USB. Temps du GPU en ms par i
 - `sys-clk` accorde aussi 921 MHz avec le chargeur utilisé.
 - Objectif : 30 fps en portable branché en USB, en 960x540 avec effets réduits. Limite : 33 ms.
 - Les sommets animés prennent 17,5 ms sur 43 à Boston et 9,4 sur 41 à l'université, à 768 MHz. Divisés par deux, on arriverait à 34 et 36 ms.
+
+## Rendu allégé du 2026-12-26 : limite de 33 ms tenue
+
+Console en portable, branchée en USB. Temps du GPU en ms par image, en 960x540 agrandi en 1280x720.
+
+| Variante | Université | Boston |
+|---|---|---|
+| Tous les leviers, 768 MHz | 41 | 42 |
+| Rendu retenu, 768 MHz | 27 | 23 |
+| Rendu retenu, avec occlusion ambiante, 768 MHz | 31 | 29 |
+| Rendu retenu, avec tissu animé, 768 MHz | 37 | 26 |
+| Rendu retenu, sur batterie, 460 MHz | 39 | 33 |
+
+- Rendu retenu : variante 8, tissu figé, sans occlusion ambiante, ombres en demi-taille, effets de fin coupés, lissage et agrandissement qui suit les arêtes.
+- Le gain vient surtout des sommets animés que rien ne lit dans l'image : les sauter retire 8 ms à l'université et 12 à Boston.
+- Processeur, thread de rendu : 12 ms à l'université, 9 à Boston.
+- Total du processeur avec le jeu (`docs/banc-processeur.md`) et 8 ms de son : 55 et 82 ms, pour 100 disponibles sur trois cœurs à 30 fps.
+- Mesuré sur deux images fixes. Le rendu en direct ajoutera le suivi des données que le jeu modifie.

@@ -1,0 +1,214 @@
+diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp
+--- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp	2026-12-25 11:45:25
++++ mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv.cpp	2026-12-25 22:47:39
+@@ -364,7 +364,7 @@
+     } else if (stage == SwStage::Geometry && info.stores.GetAny(IR::Attribute::ViewportIndex)) {
+         ctx.AddCapability(spv::Capability::MultiViewport);
+     }
+-    if (info.uses_dma || info.uses_guest_memory) {
++    if (info.uses_dma) {
+         ctx.AddCapability(spv::Capability::PhysicalStorageBufferAddresses);
+         ctx.AddExtension("SPV_KHR_physical_storage_buffer");
+     }
+diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+--- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp	2026-12-25 11:45:25
++++ mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp	2026-12-25 22:47:39
+@@ -707,7 +707,20 @@
+     ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+     ctx.OpBranchConditional(enable, load_label, merge_label);
+     ctx.AddLabel(load_label);
+-    const Id value = ctx.OpFunctionCall(ctx.U32[1], ctx.guest_load, address);
++    // table[bloc de 256 Kio] = place du bloc dans la copie compacte, liée à la place du tampon de fautes
++    const auto [table, table_ptr] = ctx.buffers[ctx.bda_pagetable_index].Alias(EmitContext::PointerType::U32);
++    const auto [mem, mem_ptr] = ctx.buffers[ctx.fault_buffer_index].Alias(EmitContext::PointerType::U32);
++    const Id lohi = ctx.OpBitcast(ctx.U32[2], address);
++    const Id lo = ctx.OpCompositeExtract(ctx.U32[1], lohi, 0);
++    const Id hi = ctx.OpCompositeExtract(ctx.U32[1], lohi, 1);
++    const Id bloc = ctx.OpUMin(ctx.U32[1],
++        ctx.OpISub(ctx.U32[1], ctx.OpBitwiseOr(ctx.U32[1], ctx.OpShiftLeftLogical(ctx.U32[1], hi, ctx.ConstU32(14U)),
++                                               ctx.OpShiftRightLogical(ctx.U32[1], lo, ctx.ConstU32(18U))), ctx.ConstU32(0x40000U)),
++        ctx.ConstU32(32767U));
++    const Id place = ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(table_ptr, table, ctx.u32_zero_value, bloc));
++    const Id dword = ctx.OpShiftRightLogical(ctx.U32[1],
++        ctx.OpIAdd(ctx.U32[1], place, ctx.OpBitwiseAnd(ctx.U32[1], lo, ctx.ConstU32(0x3FFFFU))), ctx.ConstU32(2U));
++    const Id value = ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(mem_ptr, mem, ctx.u32_zero_value, dword));
+     ctx.OpBranch(merge_label);
+     ctx.AddLabel(merge_label);
+     return ctx.OpPhi(ctx.U32[1], value, load_label, ctx.u32_zero_value, entry_label);
+@@ -725,6 +738,7 @@
+ }
+ 
+ void EmitGuestReportStatus(EmitContext& ctx, Id condition, Id bits) {
++    return;
+     const Id report_label = ctx.OpLabel();
+     const Id merge_label = ctx.OpLabel();
+     ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
+--- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp	2026-12-25 11:45:25
++++ mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp	2026-12-25 23:48:36
+@@ -145,6 +145,8 @@
+ }
+ 
+ Id EmitFPSaturate32(EmitContext& ctx, Id value) {
++    // Maxwell : .SAT fait de NaN un zéro, comme GCN
++    return ctx.OpFClamp(ctx.F32[1], value, ctx.f32_zero_value, ctx.f32_one_value);
+     // GCN's clamp modifier turns NaN into +0.0f. Test NaN on the IEEE-754 integer bit pattern
+     // so Metal's fast-math cannot fold isnan() to false.
+     const Id bits{ctx.OpBitcast(ctx.U32[1], value)};
+diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+--- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp	2026-12-25 11:45:25
++++ mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp	2026-12-25 22:47:39
+@@ -73,7 +73,7 @@
+                          Bindings& binding_)
+     : Sirit::Module(profile_.supported_spirv), info{info_}, runtime_info{runtime_info_},
+       profile{profile_}, hw_stage{info.hw_stage}, sw_stage{info.sw_stage}, binding{binding_} {
+-    if (info.uses_dma || info.uses_guest_memory) {
++    if (info.uses_dma) {
+         SetMemoryModel(spv::AddressingModel::PhysicalStorageBuffer64, spv::MemoryModel::GLSL450);
+     } else {
+         SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+@@ -245,7 +245,7 @@
+             }
+             const Id ptr{OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]),
+                                        push_data_block, ConstU32(PushData::BufSizeIndex),
+-                                       ConstU32(buffer.binding))};
++                                       ConstU32(buffer.binding >> 2), ConstU32(buffer.binding & 3))};
+             const Id size_bytes{OpLoad(U32[1], ptr)};
+             Name(size_bytes, fmt::format("buf{}_size", buffer.binding));
+             if (True(desc.used_types & IR::Type::U8) ||
+@@ -893,8 +893,8 @@
+ void EmitContext::DefinePushDataBlock() {
+     // Create push constants block for instance steps rates
+     // PS4Recomp: + u32 buf_sizes[NUM_BUFFERS] at offset 56 (buffer bounds checks).
+-    const Id buf_sizes_type{TypeArray(U32[1], ConstU32(static_cast<u32>(NUM_BUFFERS)))};
+-    Decorate(buf_sizes_type, spv::Decoration::ArrayStride, 4U);
++    const Id buf_sizes_type{TypeArray(U32[4], ConstU32(static_cast<u32>(NUM_BUFFERS / 4)))};
++    Decorate(buf_sizes_type, spv::Decoration::ArrayStride, 16U);
+     const Id struct_type{Name(
+         TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[2], buf_sizes_type, F32[1],
+                    U32[1]),
+@@ -915,13 +915,13 @@
+     MemberDecorate(struct_type, PushData::BufOffsetIndex + 1, spv::Decoration::Offset, 32U);
+     MemberDecorate(struct_type, PushData::BufOffsetIndex + 2, spv::Decoration::Offset, 48U);
+     MemberName(struct_type, PushData::BufSizeIndex, "buf_sizes");
+-    MemberDecorate(struct_type, PushData::BufSizeIndex, spv::Decoration::Offset, 56U);
++    MemberDecorate(struct_type, PushData::BufSizeIndex, spv::Decoration::Offset, 64U);
+     MemberName(struct_type, PushData::PointSizeIndex, "point_size");
+     MemberDecorate(struct_type, PushData::PointSizeIndex, spv::Decoration::Offset,
+-                   56U + 4U * static_cast<u32>(NUM_BUFFERS));
++                   64U + 4U * static_cast<u32>(NUM_BUFFERS));
+     MemberName(struct_type, PushData::ObjectIdIndex, "object_id");
+     MemberDecorate(struct_type, PushData::ObjectIdIndex, spv::Decoration::Offset,
+-                   60U + 4U * static_cast<u32>(NUM_BUFFERS));
++                   68U + 4U * static_cast<u32>(NUM_BUFFERS));
+     push_data_block = DefineVar(struct_type, spv::StorageClass::PushConstant);
+     Name(push_data_block, "push_data");
+     interfaces.push_back(push_data_block);
+@@ -1556,7 +1556,7 @@
+         get_bda_pointer = DefineGetBdaPointer();
+     }
+     if (info.uses_guest_memory) {
+-        DefineGuestMemoryFunctions();
++        // Maxwell : EmitLoadGuestU32 lit la copie compacte de la mémoire du jeu
+     }
+ 
+     if (True(info.readconst_types & Info::ReadConstType::Immediate)) {
+diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+--- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp	2026-12-25 11:45:25
++++ mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp	2026-12-25 22:47:39
+@@ -429,6 +429,49 @@
+     const auto field = [&](const IR::U32& dw, u32 offset, u32 count) {
+         return ir.BitFieldExtract(dw, ir.Imm32(offset), ir.Imm32(count));
+     };
++    if (!is_store) { // Maxwell : UAM n'a pas d'entiers 64 bits, l'adresse se calcule en deux mots
++        const IR::U32 hi0 = ir.BitwiseAnd(dw1, ir.Imm32(0xFFu)), stride32 = field(dw1, 16, 14);
++        IR::U32 off, base_lo = dw0, base_hi = hi0;
++        IR::U1 ok = ir.IEqual(field(dw3, 30, 2), ir.Imm32(0u));
++        const auto add = [&](const IR::U32& v) {
++            const IR::U32 sum = ir.IAdd(base_lo, v);
++            base_hi = ir.IAdd(base_hi, IR::U32{ir.Select(ir.ILessThan(sum, base_lo, false), ir.Imm32(1u), ir.Imm32(0u))});
++            base_lo = sum;
++        };
++        if (flags.addr64) {
++            add(IR::GetBufferIndexArg(&inst));
++            base_hi = ir.IAdd(base_hi, IR::GetBufferVOffsetArg(&inst));
++            off = ir.IAdd(ir.Imm32(u32(flags.inst_offset.Value())), IR::GetBufferSOffsetArg(&inst));
++        } else if (op == IR::Opcode::ReadConstBuffer) {
++            off = ir.ShiftLeftLogical(IR::U32{inst.Arg(1)}, ir.Imm32(2u));
++        } else {
++            off = ir.IAdd(ir.Imm32(u32(flags.inst_offset.Value())), IR::GetBufferSOffsetArg(&inst));
++            if (flags.voffset_enable) off = ir.IAdd(off, IR::GetBufferVOffsetArg(&inst));
++            if (flags.index_enable) off = ir.IAdd(off, IR::U32{ir.IMul(IR::GetBufferIndexArg(&inst), stride32)});
++        }
++        const IR::U32 size32 = IR::U32{ir.Select(ir.IEqual(stride32, ir.Imm32(0u)), dw2, IR::U32{ir.IMul(stride32, dw2)})};
++        ASSERT_MSG(!is_format || inst_typed, "lecture formatée par un V# chargé à l'exécution");
++        add(off);
++        info.uses_guest_memory = true;
++        std::array<IR::Value, 4> lu{};
++        for (u32 c = 0; c < num_dwords; ++c) {
++            if (is_format && c >= inst_components) {
++                lu[c] = ir.Imm32(c == 3 ? 1.0f : 0.0f);
++                continue;
++            }
++            IR::U1 en = ok;
++            if (!flags.addr64) en = ir.LogicalAnd(ok, ir.ILessThan(ir.IAdd(off, ir.Imm32(4 * c)), size32, false));
++            const IR::U64 a = ir.PackUint2x32(ir.CompositeConstruct(ir.IAdd(base_lo, ir.Imm32(4 * c)), base_hi));
++            const IR::U32 v = ir.LoadGuestU32(a, en);
++            lu[c] = f32_data || is_format ? IR::Value{ir.BitCast<IR::F32>(v)} : IR::Value{v};
++        }
++        const IR::Value r = num_dwords == 1 ? lu[0]
++                          : num_dwords == 2 ? ir.CompositeConstruct(lu[0], lu[1])
++                          : num_dwords == 3 ? ir.CompositeConstruct(lu[0], lu[1], lu[2])
++                                            : ir.CompositeConstruct(lu[0], lu[1], lu[2], lu[3]);
++        inst.ReplaceUsesWithAndRemove(r);
++        return;
++    }
+     // base bits 0..39: the GPU ignores bits 40..47 of the V# (games leave other values there;
+     // Uncharted 4's async compute does), as AmdGpu::Buffer::base_address does
+     const IR::U64 base = ir.PackUint2x32(ir.CompositeConstruct(dw0, ir.BitwiseAnd(dw1, ir.Imm32(0xFFu))));
+diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
+--- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp	2026-12-25 11:45:25
++++ mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp	2026-12-25 22:47:39
+@@ -256,7 +256,7 @@
+     } else if (info.uses_guest_memory) {
+         // PS4Recomp: LowerDynamicBufferAccess (resource patching); see GuestMemory in resource.h
+         info.buffers.push_back({
+-            .used_types = IR::Type::U64,
++            .used_types = IR::Type::U32,
+             .buffer_type = BufferType::BdaPagetable,
+             .is_written = false,
+         });
+--- ../etape2/TLOU-Remastered-Mac/3rdparty/spirv-cross/spirv_glsl.cpp	2026-12-25 11:56:36
++++ mac-src/3rdparty/spirv-cross/spirv_glsl.cpp	2026-12-25 23:48:36
+@@ -8297,6 +8297,9 @@
+ 	case OpGroupNonUniformBallotBitCount:
+ 	case OpGroupNonUniformBallotBitExtract:
+ 	case OpGroupNonUniformInverseBallot:
++	case OpGroupNonUniformShuffle:
++	case OpGroupNonUniformShuffleXor:
++	case OpGroupNonUniformQuadBroadcast:
+ 		return true;
+ 	case OpGroupNonUniformIAdd:
+ 	case OpGroupNonUniformFAdd:
+@@ -9782,6 +9785,9 @@
+ 
+ void CompilerGLSL::emit_nminmax_op(uint32_t result_type, uint32_t id, uint32_t op0, uint32_t op1, GLSLstd450 op)
+ {
++	// Maxwell : FMNMX rend déjà l'opérande qui n'est pas NaN.
++	emit_binary_func_op(result_type, id, op0, op1, op == GLSLstd450NMin ? "min" : "max");
++	return;
+ 	// Need to emulate this call.
+ 	uint32_t &ids = extra_sub_expressions[id];
+ 	if (!ids)
+@@ -16445,7 +16451,10 @@
+ 
+ 	case OpDemoteToHelperInvocationEXT:
+ 		if (!options.vulkan_semantics)
+-			SPIRV_CROSS_THROW("GL_EXT_demote_to_helper_invocation is only supported in Vulkan GLSL.");
++		{
++			statement("discard;"); // Maxwell : KIL garde l'invocation comme aide aux dérivées
++			break;
++		}
+ 		require_extension_internal("GL_EXT_demote_to_helper_invocation");
+ 		statement(backend.demote_literal, ";");
+ 		break;

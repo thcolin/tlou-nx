@@ -1,0 +1,201 @@
+diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+--- ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm	2026-12-25 17:24:20
++++ mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm	2026-12-25 22:39:43
+@@ -4607,6 +4607,40 @@
+ ShaderSelection g_select;
+ bool g_learning = false, g_keyed = false;
+ SelectKey g_learn_key;
++// Capture compacte (PS4_TLOU_FLUX=1) : flux.bin ne contient que les pages de 16 Kio qui changent entre deux passes,
++// les paquets PM4 dans l'ordre d'exécution, et chaque texture du GPU une seule fois, à son premier usage.
++FILE* g_flux = nullptr;
++std::unordered_map<uint64_t, uint64_t> g_pages;
++std::set<std::pair<uint64_t, uint32_t>> g_vues;
++uint64_t PageHash(const uint8_t* p) {
++    uint64_t h[8] = {1, 2, 3, 4, 5, 6, 7, 8};
++    for (size_t i = 0; i < kPage; i += 64)
++        for (int k = 0; k < 8; ++k) {
++            uint64_t v;
++            memcpy(&v, p + i + k * 8, 8);
++            h[k] = (h[k] ^ v) * 0x9E3779B97F4A7C15ull;
++            h[k] ^= h[k] >> 29;
++        }
++    uint64_t r = 0;
++    for (int k = 0; k < 8; ++k) r = (r ^ h[k]) * 0xD6E8FEB86659FD93ull, r ^= r >> 32;
++    return r;
++}
++void FluxRec(uint32_t kind, uint32_t pass, uint64_t addr, uint32_t extra, const void* data, uint32_t size) {
++    const uint32_t head[8] = {0x58554C46u, kind, pass, size, (uint32_t)addr, (uint32_t)(addr >> 32), extra, 0};
++    fwrite(head, 1, sizeof(head), g_flux);
++    fwrite(data, 1, size, g_flux);
++}
++// kind 1 : page lue par la passe ; kind 2 : page écrite par la passe
++void FluxPages(const std::vector<std::pair<uint64_t, uint64_t>>& r, uint32_t kind, uint32_t pass) {
++    for (auto& [a, n] : ClampReadable(S.ctx->mem_base, CoalescePages(r, S.ctx->mem_size)))
++        for (uint64_t p = a; p + kPage <= a + n; p += kPage) {
++            const uint64_t h = PageHash(S.ctx->mem_base + p);
++            auto [it, neuf] = g_pages.try_emplace(p, h);
++            if (!neuf && it->second == h) continue;
++            it->second = h;
++            FluxRec(kind, pass, p, 0, S.ctx->mem_base + p, (uint32_t)kPage);
++        }
++}
+ uint32_t g_unknown = 0; // selected passes of the captured frame whose key the learning frame had not
+ std::vector<ShaderSelection::Range> g_learn_reads, g_learn_writes;
+ // a guest memory dispatch (GmRunSync): its inputs were stored after its probe, before
+@@ -4664,6 +4698,14 @@
+     }
+     fprintf(stderr, "[gnm-capture] capturing frame %llu into %s\n", (unsigned long long)frame, w->Dir().c_str());
+     g_writer = std::move(w);
++    if (getenv("PS4_TLOU_FLUX")) {
++        g_replay_all = true;
++        g_next = 0;
++        g_pages.clear();
++        g_vues.clear();
++        g_flux = fopen((g_writer->Dir() + "/flux.bin").c_str(), "wb");
++        setvbuf(g_flux, nullptr, _IOFBF, 8 << 20);
++    }
+ }
+ 
+ bool Replayable(uint32_t idx) {
+@@ -4777,7 +4819,7 @@
+     tr.role = "t" + std::to_string(g_tex.size()) + "_" + role;
+     tr.written = written;
+     tr.id = gid;
+-    if (g_pass->replayable) {
++    if (g_pass->replayable && (!g_flux || g_vues.insert({(uint64_t)(uintptr_t)t, 0}).second)) {
+         std::vector<uint8_t> raw;
+         if (!g_budget.Fits(RawSize(gid))) tr.readback = kReadbackBudget; // not read at all
+         else if (ReadForPass(t, &tr, &raw)) g_writer->SavePre(g_pass->index, &tr, raw, &g_budget);
+@@ -5027,13 +5069,21 @@
+     }
+     // estimated lengths (fetch shaders, ApproxImageBytes) may reach into guard pages: only readable
+     // guest memory is stored
+-    if (p->replayable && !g_inputs_taken)
++    if (g_flux && !g_inputs_taken) FluxPages(g_reads, 1, p->index);
++    if (p->replayable && !g_flux && !g_inputs_taken)
+         for (auto& [a, n] : ClampReadable(S.ctx->mem_base, CoalescePages(g_reads, S.ctx->mem_size)))
+             p->inputs.push_back(g_writer->Snapshot(S.ctx->mem_base, a, n));
+     Commit();
+     WaitAll();
+-    if (p->replayable) {
++    if (g_flux) {
++        std::vector<std::pair<uint64_t, uint64_t>> w = g_guest_written;
+         for (const BufferRec& b : p->buffers)
++            if (b.written) w.push_back({b.addr, b.size});
++        FluxPages(w, 2, p->index);
++        for (const auto& [ii, t] : g_storage) g_vues.insert({(uint64_t)(uintptr_t)t, 0});
++    }
++    if (p->replayable && !g_flux) {
++        for (const BufferRec& b : p->buffers)
+             if (b.written)
+                 for (auto& [a, n] : ClampReadable(S.ctx->mem_base, {{b.addr, b.size}}))
+                     p->outputs.push_back(g_writer->Snapshot(S.ctx->mem_base, a, n));
+@@ -5042,7 +5092,7 @@
+     }
+     g_inputs_taken = false;
+     g_guest_written.clear();
+-    if (p->replayable) {
++    if (p->replayable && !g_flux) {
+         // the pass has completed: what it read must still be what was stored (a guest thread
+         // rewriting a buffer, or other GPU work writing a sampled texture, would make the stored
+         // pass differ from the one that ran)
+@@ -5063,7 +5113,7 @@
+         if (!tr.written || (!tr.readback.empty() && tr.readback != kReadbackBudget)) continue;
+         std::vector<uint8_t> raw;
+         if (!ReadForPass(g_tex[i], &tr, &raw)) continue;
+-        g_writer->SavePost(p->index, p->replayable, &tr, raw, &g_budget, g_thumb);
++        g_writer->SavePost(p->index, p->replayable && !g_flux, &tr, raw, &g_budget, g_thumb);
+     }
+     g_writer->AddPass(std::move(*p));
+     delete p;
+@@ -5082,6 +5132,8 @@
+     if (g_pass->replayable) {
+         std::vector<std::pair<uint64_t, uint64_t>> in = g_reads;
+         in.insert(in.end(), accessed.begin(), accessed.end());
++        if (g_flux) FluxPages(in, 1, g_pass->index);
++        else
+         for (auto& [a, n] : ClampReadable(S.ctx->mem_base, CoalescePages(in, S.ctx->mem_size)))
+             g_pass->inputs.push_back(g_writer->Snapshot(S.ctx->mem_base, a, n));
+         g_inputs_taken = true;
+@@ -5103,6 +5155,7 @@
+         fprintf(stderr, "[gnm-capture] frame %llu: %u selected passes had no matching pass in the learning frame (the "
+                         "frames differ: occurrences shifted, producers of those passes may be missing or wrong)\n",
+                 (unsigned long long)g_writer->Frame(), g_unknown);
++    if (g_flux) fclose(g_flux), g_flux = nullptr;
+     std::string err;
+     if (g_writer->Finish(&err))
+         fprintf(stderr, "[gnm-capture] frame %llu: %zu passes written to %s (%llu MiB raw, %llu write failures)\n",
+@@ -9934,6 +9987,7 @@
+     static const char* dir = getenv("PS4_SCREENSHOT_DIR");
+     if (const int req = g_ps4_gnm_dump_request) {
+         g_ps4_gnm_dump_request = 0;
++        if (req & 8) cap::Setup(present_idx + 1, S.ctx->mem_size);
+         if (req & 1) s_req_rt_present = present_idx + 1;
+         if (req & 2) s_req_draws_present = present_idx + 1;
+         if (req & 4) { // trace the work of the next present (like PS4_GNM_TRACE=p<next>:1)
+@@ -16807,6 +16861,10 @@
+ 
+ } // namespace ps4draw
+ 
++extern "C" void ps4_tlou_pm4(uint32_t file, const uint32_t* w, uint32_t n) {
++    namespace c = ps4draw::cap;
++    if (c::g_flux && c::InFrame()) c::FluxRec(3, c::g_next, 0, file, w, n * 4);
++}
+ extern "C" void ps4_gnm_guest_remapped(uint64_t addr, uint64_t size) {
+     std::lock_guard<std::mutex> lk(ps4draw::g_remap_mutex);
+     ps4draw::g_remapped.push_back({addr, size});
+diff --color -u -r -x *.o -x *.d ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
+--- ../etape2/mac-h/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm	2026-12-25 17:24:20
++++ mac-cap/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm	2026-12-25 22:39:44
+@@ -782,6 +782,7 @@
+ // filler: the CP skips just the header. Frostbite pads compute rings with it before each IB.
+ static inline bool IsNopPad(uint32_t header) { return header == 0xffff1000u; }
+ 
++extern "C" void ps4_tlou_pm4(uint32_t file, const uint32_t* w, uint32_t n);
+ static std::atomic<bool> s_logged_ce{false};
+ 
+ // Runs the CE until it blocks on WAIT_ON_DE_COUNTER_DIFF (unless `force`) or finishes.
+@@ -1002,6 +1003,7 @@
+ 
+             // PS4_GNM_STATS=1: histogram of type-3 opcodes, printed every 600 submits.
+             if (g_gnm_stats) g_gnm_hist[opcode]++;
++            ps4_tlou_pm4(0, &dcb_words[pc], 1 + payload_dw);
+ 
+             switch (opcode) {
+             case PM4_OP_SET_CONFIG_REG: ApplySetReg(0x2000, payload, payload_dw); break;
+@@ -1298,6 +1300,7 @@
+         if (f.pc + 1 + payload_dw > f.dw) return; // truncated: step 0 drops the rest
+         const uint32_t *payload = &f.words[f.pc + 1];
+         pk.step = 1 + payload_dw;
++        ps4_tlou_pm4(1 + slot, &f.words[f.pc], 1 + payload_dw);
+         switch (opcode) {
+         case PM4_OP_RELEASE_MEM:
+             if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueCompute);
+--- ../etape2/mac-h/runtime/modules/libScePad/ps4_pad.m	2026-12-25 17:24:20
++++ mac-cap/runtime/modules/libScePad/ps4_pad.m	2026-12-25 22:39:44
+@@ -714,7 +714,7 @@
+ extern volatile int g_ps4_gnm_gpu_capture_request;
+ typedef enum {
+   PAD_CTL_HOLD, PAD_CTL_SHOT, PAD_CTL_DUMPRT, PAD_CTL_DUMPDRAWS, PAD_CTL_TRACE, PAD_CTL_GPUCAPTURE, PAD_CTL_CLOSE,
+-  PAD_CTL_TERMINATE
++  PAD_CTL_TERMINATE, PAD_CTL_FLUX
+ } PadCtlKind;
+ typedef struct { PadCtlKind kind; long dur; uint32_t mask; int lx, ly, rx, ry, in_flips; } PadCtlCmd;
+ 
+@@ -724,6 +724,7 @@
+   case PAD_CTL_DUMPRT: g_ps4_gnm_dump_request |= 1; break;
+   case PAD_CTL_DUMPDRAWS: g_ps4_gnm_dump_request |= 2; break;
+   case PAD_CTL_TRACE: g_ps4_gnm_dump_request |= 4; break;
++  case PAD_CTL_FLUX: g_ps4_gnm_dump_request |= 8; break;
+   case PAD_CTL_GPUCAPTURE: g_ps4_gnm_gpu_capture_request = 1; break;
+   case PAD_CTL_CLOSE: {
+     extern void ps4_metal_screen_request_close(void);
+@@ -772,6 +773,8 @@
+     PadCtlCmd cmd = {PAD_CTL_HOLD, 0, 0, -1, -1, -1, -1, in_flips};
+     if (strncmp(line, "shot", 4) == 0) {
+       cmd.kind = PAD_CTL_SHOT;
++    } else if (strncmp(line, "flux", 4) == 0) {
++      cmd.kind = PAD_CTL_FLUX;
+     } else if (strncmp(line, "dumprt", 6) == 0) {
+       cmd.kind = PAD_CTL_DUMPRT;
+     } else if (strncmp(line, "dumpdraws", 9) == 0) {

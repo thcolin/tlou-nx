@@ -71,7 +71,8 @@ Next steps, each with a condition that stops the work:
 - Step 5: make one level playable, the university, then Boston. Stop if the university runs under 25 frames per second, or
    Boston under 20.
 
-Animated cloth and hair cost about 38 ms of GPU per frame at the university, so they stay frozen for now. Network,
+Animated cloth and hair stay frozen for now: the game runs one cloth step per 11 ms elapsed, about 5 ms of GPU each,
+so about 15 ms per frame at 30 frames per second. Network,
 voice, JPEG, PNG and H.264 video answer as absent.
 
 ### The PS3 version

@@ -20,6 +20,7 @@ Dix images consécutives de l'université, rejouées par les appels du jeu. Temp
 | Tissu figé | 31 | 38 |
 
 - Limite pour 30 images par seconde : 33 ms chacun. Le GPU tient avec le tissu figé, pas le processeur.
+- Tissu : le jeu en calcule un pas par tranche d'environ 11 ms écoulées, 9 au plus, et chaque pas coûte environ 5 ms de GPU. La suite d'images a été capturée au ralenti et en fait 9. À 30 images par seconde, le jeu en ferait 3, soit environ 15 ms.
 - Processeur par poste : paquets 10, liaisons 7, cache 6, tables 4, envois 3, shaders 3, sommets 2, état 1.
 - Mémoire du rendu : 325 Mio.
 

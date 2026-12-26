@@ -113,6 +113,26 @@ diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/g
      }
  
      if (True(info.readconst_types & Info::ReadConstType::Immediate)) {
+diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+--- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h	2026-12-25 11:45:25
++++ mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h	2026-12-26 10:17:50
+@@ -263,13 +263,14 @@
+         if (!Sirit::ValidId(size)) {
+             return index;
+         }
+-        return OpSelect(U32[1], OpULessThan(U1[1], index, size), index, u32_zero_value);
++        // Maxwell : une lecture hors limites relit le dernier mot au lieu de coûter un branchement
++        return OpUMin(U32[1], index, OpISub(U32[1], size, u32_one_value));
+     }
+     Id ZeroIfOutOfBounds(Id type, Id zero, Id value, Id index, Id size) {
+         if (!Sirit::ValidId(size)) {
+             return value;
+         }
+-        return OpSelect(type, OpULessThan(U1[1], index, size), value, zero);
++        return value;
+     }
+ 
+     Id EmitDwordMemoryRead(Id address, auto&& fallback) {
 diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
 --- ../etape2/TLOU-Remastered-Mac/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp	2026-12-25 11:45:25
 +++ mac-src/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp	2026-12-25 22:47:39
@@ -178,37 +198,3 @@ diff --color -u -r -x *.o -x *.d -x *.a ../etape2/TLOU-Remastered-Mac/3rdparty/g
              .buffer_type = BufferType::BdaPagetable,
              .is_written = false,
          });
---- ../etape2/TLOU-Remastered-Mac/3rdparty/spirv-cross/spirv_glsl.cpp	2026-12-25 11:56:36
-+++ mac-src/3rdparty/spirv-cross/spirv_glsl.cpp	2026-12-25 23:48:36
-@@ -8297,6 +8297,9 @@
- 	case OpGroupNonUniformBallotBitCount:
- 	case OpGroupNonUniformBallotBitExtract:
- 	case OpGroupNonUniformInverseBallot:
-+	case OpGroupNonUniformShuffle:
-+	case OpGroupNonUniformShuffleXor:
-+	case OpGroupNonUniformQuadBroadcast:
- 		return true;
- 	case OpGroupNonUniformIAdd:
- 	case OpGroupNonUniformFAdd:
-@@ -9782,6 +9785,9 @@
- 
- void CompilerGLSL::emit_nminmax_op(uint32_t result_type, uint32_t id, uint32_t op0, uint32_t op1, GLSLstd450 op)
- {
-+	// Maxwell : FMNMX rend déjà l'opérande qui n'est pas NaN.
-+	emit_binary_func_op(result_type, id, op0, op1, op == GLSLstd450NMin ? "min" : "max");
-+	return;
- 	// Need to emulate this call.
- 	uint32_t &ids = extra_sub_expressions[id];
- 	if (!ids)
-@@ -16445,7 +16451,10 @@
- 
- 	case OpDemoteToHelperInvocationEXT:
- 		if (!options.vulkan_semantics)
--			SPIRV_CROSS_THROW("GL_EXT_demote_to_helper_invocation is only supported in Vulkan GLSL.");
-+		{
-+			statement("discard;"); // Maxwell : KIL garde l'invocation comme aide aux dérivées
-+			break;
-+		}
- 		require_extension_internal("GL_EXT_demote_to_helper_invocation");
- 		statement(backend.demote_literal, ";");
- 		break;

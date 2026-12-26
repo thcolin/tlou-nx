@@ -18,4 +18,5 @@ for f in glob.glob(sys.argv[1]+'/*.*'):
     if 'float tmax(' in s or '#define GOW3_FMZ 1\n' not in s:continue
     n=re.sub(r'(?<![A-Za-z_0-9])(max|min|clamp)\(',r't\1(',s)
     n=re.sub(r'(shared_mem_u32\[.+?\]) = uint\(subgroupAny\((\w+)\)\);',r'{ \1 = 0u; barrier(); if (\2) { atomicOr(\1, 1u); } } // lavapipe : sous-groupes de 4',n)
+    n=re.sub(r'(shared_mem_u32\[.+?\]) = \(subgroupBallot\((.+?)\)\.xy\)\.x;',r'{ \1 = 0u; barrier(); if (\2) { atomicOr(\1, 1u << (gl_LocalInvocationIndex & 31u)); } }',n)
     if n!=s: open(f,'w').write(n.replace('#define GOW3_FMZ 1\n',D,1))

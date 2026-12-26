@@ -1,5 +1,6 @@
-// Rejoue en boucle une image du jeu capturée sur le Mac : paquets PM4, tables de ressources et état lus comme le
-// ferait le portage, shaders compilés d'avance. Tout ce qui se passe est dans sdmc:/switch/tlou-rejeu/journal.txt.
+// Rejoue des images du jeu capturées sur le Mac : paquets PM4, tables de ressources et état lus comme le ferait le
+// portage, shaders compilés d'avance. Enchaîne seul les variantes d'optimisation sur chaque scène et mesure chacune.
+// Tout ce qui se passe est dans sdmc:/switch/tlou-rejeu/journal.txt.
 #include <switch.h>
 #include <deko3d.h>
 #include <malloc.h>
@@ -11,6 +12,8 @@
 #include <sys/stat.h>
 #include <zlib.h>
 #include <algorithm>
+#include <deque>
+#include <string>
 #include <vector>
 #include "../commun/format.h"
 #include "../commun/srt.h"
@@ -21,6 +24,7 @@ Gow3Settings g_settings;
 void gow3_log_flush(void) { if (g_gow3_log_file) fflush(g_gow3_log_file); }
 void nx_clock_tick(char* ligne, size_t taille);
 unsigned nx_clock_get_mhz(int m);
+void nx_clock_set_mhz(int m, unsigned mhz);
 u32 __nx_applet_exit_mode = 0;
 }
 #define DOSSIER "sdmc:/switch/tlou-rejeu/"
@@ -80,6 +84,8 @@ static void DeboguerDk(void*, const char* ctx, DkResult r, const char* msg) {
 struct Zone { DkMemBlock bloc; u8* cpu; DkGpuAddr gpu; u32 taille; };
 static u64 octets_gpu[8]; // par usage
 static const char* const usages[8] = {"mémoire du jeu", "copie pour remise à zéro", "textures converties", "surfaces de rendu", "shaders", "commandes et tampons par image", "descripteurs et divers", "écran et relevés"};
+static bool dans_scene;                       // ce qui s'alloue est rendu à la fin de la scène
+static std::vector<DkMemBlock> blocs_scene;
 static Zone Allouer(int usage, u64 n, u32 drapeaux) {
     Zone z{};
     n = (n + 0xFFF) & ~0xFFFull;
@@ -92,13 +98,16 @@ static Zone Allouer(int usage, u64 n, u32 drapeaux) {
     z.gpu = dkMemBlockGetGpuAddr(z.bloc);
     z.taille = (u32)n;
     octets_gpu[usage] += n;
+    if (dans_scene) blocs_scene.push_back(z.bloc);
     return z;
 }
 static DkQueueMaker fabrique_file;
-static bool OuvrirFile() {
+// Chaque calcul recopie environ 1 Kio dans l'anneau de la file à l'envoi : trop petit, dkQueueSubmitCommands attend le GPU.
+static bool OuvrirFile(bool grande) {
     dkQueueMakerDefaults(&fabrique_file, dev);
-    fabrique_file.commandMemorySize = 1 << 18;
-    fabrique_file.flushThreshold = 1 << 15;
+    fabrique_file.commandMemorySize = grande ? 8 << 20 : 1 << 18;
+    fabrique_file.flushThreshold = grande ? 1 << 17 : 1 << 15;
+    if (grande) fabrique_file.maxConcurrentComputeJobs = 2048;
     fabrique_file.perWarpScratchMemorySize = 0x10000;
     file_gpu = dkQueueCreate(&fabrique_file);
     file_perdue = false;
@@ -109,6 +118,9 @@ static bool OuvrirFile() {
 struct Unite { int16_t image, sampler, type, entier; };
 struct Etage {
     EtageInfo i;
+    EtageSuite suite;
+    const Emplacement* places;   // nul pour un étage d'origine
+    const ChampInfo* champs;
     const u32* prog;
     const Tampon* tampons;
     const Image_* images;
@@ -119,11 +131,26 @@ struct Etage {
     DkShader shader, tot;   // tot : tests de profondeur avant le shader
     bool pret, a_tot;
 };
-struct Cible { CibleInfo i; DkImage image; u32 depart; bool profondeur; };
+struct Cible {
+    CibleInfo i;                 // tailles du jeu
+    DkImage image, depart_petit; // image : celle que la variante utilise
+    Zone plein, petit, zone_depart;
+    u32 depart, l, h;            // l, h : taille de l'image utilisée
+    float ech;
+    bool profondeur;
+};
 struct Texture { TexInfo i; DkImage image; };
 static Entete tete;
 static u32 table[TLR_NBLOCS];
-static std::vector<Etage> etages;
+enum { JEU_ORIGINE, JEU_CORRIGE, JEU_LDG, JEU_960, NJEUX };
+static const u8 repli[NJEUX] = {0, 0, JEU_CORRIGE, JEU_CORRIGE};
+static std::vector<Etage> jeux[NJEUX];
+static u32 jeu;                               // jeu de shaders de la variante
+static const Etage& E(int n) {
+    u32 j = jeu;
+    while (j && ((size_t)n >= jeux[j].size() || !jeux[j][n].pret)) j = repli[j];
+    return jeux[j][n];
+}
 static std::vector<Cible> cibles;
 static std::vector<Texture> textures;
 static std::vector<Passe> passes;
@@ -131,7 +158,10 @@ static std::vector<Vue> vues;
 static std::vector<SamplerInfo> samplers;
 static std::vector<Plage> restaure;
 static std::vector<u32> pm4, regs_depart;
-static std::vector<std::vector<u8>> gardes; // blocs que les étages pointent
+static std::deque<std::vector<u8>> gardes;    // blocs que les étages pointent
+struct Resultat { Attendu a; const u8* d; };
+static std::vector<const u32*> plats_prets;   // par passe * 2 + étage
+static std::vector<Resultat> attendus;        // tissu calculé sur le Mac
 static Zone z_jeu, z_copie, z_code, z_desc, z_table, z_depart, z_cmd, z_anneau, z_reperes, z_lecture, z_ecran, z_gds;
 static u32 nb_textures_ko;
 
@@ -190,7 +220,8 @@ static void Envoyer(DkCmdBuf c, bool attendre) {
 }
 
 // ---------------------------------------------------------------- chargement
-static bool bruts, emulateur, sans_depart; // fichier sans-depart.txt : les surfaces ne partent pas de l'image précédente, pour voir ce qui est vraiment dessiné
+static bool bruts, emulateur;
+static u32 seules;   // émulateur : masque des variantes à passer
 struct Reserve { Zone z; u32 pris; };
 static std::vector<Reserve> reserves_textures;
 static bool Loger(std::vector<Reserve>& l, int usage, u64 n, u32 align, DkMemBlock* m, u32* o) {
@@ -269,29 +300,32 @@ static void PreparerTexture(u32 id, const u8* d, u64 n) {
     EnvoyerImage(&t.image, d, n, r, of, nv, ty);
 }
 
-static std::vector<Zone> zones_cibles;
 static u32 depart_pris;
-static void PreparerCible(u32 id, const u8* d, u64 n) {
-    Cible& c = cibles[id];
-    memcpy(&c.i, d, sizeof c.i);
-    c.profondeur = EstProfondeur(c.i.format);
+static void FormerCible(Cible& c, DkImage* im, Zone* z, u32 l, u32 h, bool comprimee) {
     DkImageLayoutMaker lm;
     dkImageLayoutMakerDefaults(&lm, dev);
     lm.type = c.i.couches > 1 ? DkImageType_2DArray : DkImageType_2D;
-    lm.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine | (c.i.stockage ? DkImageFlags_UsageLoadStore : 0);
+    lm.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine | (c.i.stockage ? DkImageFlags_UsageLoadStore : 0) | (comprimee ? DkImageFlags_HwCompression : 0);
     lm.format = (DkImageFormat)c.i.format;
-    lm.dimensions[0] = c.i.largeur;
-    lm.dimensions[1] = c.i.hauteur;
+    lm.dimensions[0] = l;
+    lm.dimensions[1] = h;
     lm.dimensions[2] = c.i.couches > 1 ? c.i.couches : 0;
-    DkImageLayout l;
-    dkImageLayoutInitialize(&l, &lm);
-    Zone z = Allouer(3, dkImageLayoutGetSize(&l), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
-    if (!z.bloc) return;
-    zones_cibles.push_back(z);
-    dkImageInitialize(&c.image, &l, z.bloc, 0);
+    DkImageLayout f;
+    dkImageLayoutInitialize(&f, &lm);
+    // une image comprimée s'aligne sur une grande page
+    if (!z->bloc) *z = Allouer(3, (dkImageLayoutGetSize(&f) + 0x1FFFF) & ~0x1FFFFull, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+    if (z->bloc) dkImageInitialize(im, &f, z->bloc, 0);
+}
+static void PreparerCible(u32 id, const u8* d, u64 n) {
+    Cible& c = cibles[id];
+    c = {};
+    memcpy(&c.i, d, sizeof c.i);
+    c.profondeur = EstProfondeur(c.i.format);
+    c.l = c.i.largeur, c.h = c.i.hauteur, c.ech = 1;
+    FormerCible(c, &c.image, &c.plein, c.l, c.h, false);
     c.depart = ~0u;
     // aucune profondeur ne passe d'une image à l'autre dans ces scènes : effacée ou copiée avant d'être lue
-    if (!c.i.taille || c.profondeur || sans_depart) return;
+    if (!c.i.taille || c.profondeur) return;
     const u8* s = d + sizeof c.i;
     depart_pris = (depart_pris + 255) & ~255u;
     if (depart_pris + c.i.taille > z_depart.taille) { Dire("surface %u : plus de place pour son contenu de départ", id); return; }
@@ -318,17 +352,28 @@ static bool ChargerShader(DkShader* s, const u8* dksh, u32 n, bool tot) {
     return dkShaderIsValid(s);
 }
 
-static void PreparerEtage(u32 id, std::vector<u8>&& d) {
+static void PreparerEtage(u32 j, u32 id, std::vector<u8>&& d) {
     gardes.push_back(std::move(d));
     const u8* p = gardes.back().data();
-    Etage& e = etages[id];
+    if (jeux[j].size() < tete.netages) jeux[j].resize(tete.netages);
+    if (id >= jeux[j].size()) return;
+    Etage& e = jeux[j][id];
     memcpy(&e.i, p, sizeof e.i);
     p += sizeof e.i;
+    const bool suite = e.i.plans & 2;
+    e.i.plans &= 1;
+    e.suite = {std::max(16u, e.i.plat), 0, 0, 0};
+    if (suite) memcpy(&e.suite, p, sizeof e.suite), p += sizeof e.suite;
     e.prog = (const u32*)p; p += e.i.nprog * 4;
     e.tampons = (const Tampon*)p; p += e.i.ntampons * sizeof(Tampon);
     e.images = (const Image_*)p; p += e.i.nimages * sizeof(Image_);
     e.samplers = (const Sampler_*)p; p += e.i.nsamplers * sizeof(Sampler_);
     e.attributs = (const Attribut*)p; p += e.i.nattributs * sizeof(Attribut);
+    e.places = nullptr;
+    if (suite) {
+        e.places = (const Emplacement*)p; p += e.i.ntampons * sizeof(Emplacement);
+        e.champs = (const ChampInfo*)p; p += e.suite.nchamps * sizeof(ChampInfo);
+    }
     e.unites = (const Unite*)p; p += e.i.nunites * sizeof(Unite);
     e.stockage = (const int16_t*)p; p += (e.i.nstockage + (e.i.nstockage & 1)) * 2;
     if (!e.i.dksh) return;
@@ -363,7 +408,7 @@ static bool LireBloc(FILE* f, Bloc* b, std::vector<u8>* d, u8* vers) {
 }
 
 static void Progression(float f);
-static bool Charger(const char* chemin) {
+static bool Charger(const char* chemin, float de, float a) {
     FILE* f = fopen(chemin, "rb");
     if (!f) { Dire("fichier absent : %s", chemin); return false; }
     tampon_fichier = (u8*)malloc(1 << 20);
@@ -387,10 +432,9 @@ static bool Charger(const char* chemin) {
             memcpy(&tete, neuf.data(), sizeof tete);
             if (tete.magie != TLR_MAGIE || tete.version != 1) { Dire("fichier d'une autre version"); fclose(f); return false; }
             Dire("scène %s : %u passes, %u étages, %u textures, %u surfaces, %u vues", tete.scene, tete.npasses, tete.netages, tete.ntextures, tete.ncibles, tete.nvues);
-            etages.resize(tete.netages); cibles.resize(tete.ncibles); textures.resize(tete.ntextures);
-            gardes.reserve(tete.netages);
+            jeux[0].resize(tete.netages); cibles.resize(tete.ncibles); textures.resize(tete.ntextures);
             z_jeu = Allouer(0, tete.memoire + (1 << 20), DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached);
-            z_code = Allouer(4, 8 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+            z_code = Allouer(4, 16 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
             z_depart = Allouer(1, 160 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
             z_envoi = Allouer(7, 48 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
             if (!z_jeu.bloc || !z_code.bloc || !z_depart.bloc || !z_envoi.bloc) { fclose(f); return false; }
@@ -403,13 +447,28 @@ static bool Charger(const char* chemin) {
         case B_PASSES: copier(passes); break;
         case B_SAMPLERS: copier(samplers); break;
         case B_VUES: copier(vues); break;
-        case B_ETAGE: snprintf(ou_en_est, sizeof ou_en_est, "étage %u", b.id); PreparerEtage(b.id, std::move(neuf)); break;
+        case B_ETAGE: snprintf(ou_en_est, sizeof ou_en_est, "étage %u", b.id); PreparerEtage(0, b.id, std::move(neuf)); break;
+        case B_JEU: snprintf(ou_en_est, sizeof ou_en_est, "jeu de shaders %u étage %u", b.id >> 16, b.id & 0xFFFF); if (b.id >> 16 < NJEUX) PreparerEtage(b.id >> 16, b.id & 0xFFFF, std::move(neuf)); break;
+        case B_PLATS: {
+            gardes.push_back(std::move(neuf));
+            const std::vector<u8>& g = gardes.back();
+            plats_prets.assign(passes.size() * 2, nullptr);
+            for (size_t i = 0; i + sizeof(PlatPret) <= g.size();) {
+                PlatPret h;
+                memcpy(&h, &g[i], sizeof h);
+                i += sizeof h;
+                if (h.passe < passes.size()) plats_prets[h.passe * 2 + h.etage] = (const u32*)&g[i];
+                i += h.mots * 4;
+            }
+            break;
+        }
+        case B_ATTENDU: { gardes.push_back(std::move(neuf)); Resultat r; memcpy(&r.a, gardes.back().data(), sizeof r.a); r.d = gardes.back().data() + sizeof r.a; attendus.push_back(r); break; }
         case B_CIBLE: snprintf(ou_en_est, sizeof ou_en_est, "surface %u", b.id); PreparerCible(b.id, neuf.data(), neuf.size()); break;
         case B_TEXTURE: snprintf(ou_en_est, sizeof ou_en_est, "texture %u", b.id); PreparerTexture(b.id, neuf.data(), neuf.size()); break;
         default: break;
         }
         static u32 vus;
-        if (++vus % 40 == 0 && taille) Progression((float)ftell(f) / taille);
+        if (++vus % 40 == 0 && taille) Progression(de + (a - de) * ftell(f) / taille);
         if (file_perdue) { Dire("la file du GPU est en erreur au chargement (%s)", ou_en_est); fclose(f); return false; }
     }
     fclose(f);
@@ -417,10 +476,13 @@ static bool Charger(const char* chemin) {
     return !passes.empty();
 }
 
+static bool blanche_prete;
 static void Descripteurs() {
+    memset(hach_vues, 0, sizeof hach_vues), memset(hach_samplers, 0, sizeof hach_samplers), memset(hach_cibles, 0, sizeof hach_cibles);
     DkImageDescriptor* di = (DkImageDescriptor*)z_desc.cpu;
     // vue 0 : texture blanche de remplacement
     static DkImage blanche;
+    if (!blanche_prete) {
     DkImageLayoutMaker lm;
     dkImageLayoutMakerDefaults(&lm, dev);
     lm.format = DkImageFormat_RGBA8_Unorm;
@@ -434,6 +496,8 @@ static void Descripteurs() {
     u8 gris[64];
     memset(gris, 0x80, 64);
     EnvoyerImage(&blanche, gris, 64, {{0, 0, 0, 4, 4, 1}}, {0}, {0}, DkImageType_2D);
+    blanche_prete = true;
+    }
     DkImageView vb;
     dkImageViewDefaults(&vb, &blanche);
     dkImageDescriptorInitialize(&di[0], &vb, false, false);
@@ -495,11 +559,15 @@ static void Horodater(DkCmdBuf c, u32 i) { dkCmdBufReportCounter(c, DkCounter_Ti
 
 static bool verifier; // compare les données aplaties à celles de la capture, une fois
 
-static void Lier(const Etage& e, const u32* ud, DkStage st, u32* empreinte) {
-    alignas(16) u32 plat[2048];
+struct Flux { DkGpuAddr adresse; u32 pas, taille; };
+static Flux flux[16];                          // tampons lus par l'assembleur de sommets
+static void Lier(const Etage& e, const u32* ud, DkStage st, u32* empreinte, u32 cle) {
+    alignas(16) static u32 plat[16384];
     const u64 a = detail ? armGetSystemTick() : 0;
     memcpy(plat, ud, 64);
+    if (e.i.plat > 16) memset(plat + 16, 0, (e.i.plat - 16) * 4);
     if (e.i.nprog) srt_executer(e.prog, e.i.nprog, ud, plat, Lire);
+    if (const u32* pret = cle < plats_prets.size() ? plats_prets[cle] : nullptr) memcpy(plat, pret, e.i.plat * 4);
     n_mots_plats += e.i.plat;
     if (verifier) {
         u64 h = 0xcbf29ce484222325ull;
@@ -509,38 +577,52 @@ static void Lier(const Etage& e, const u32* ud, DkStage st, u32* empreinte) {
     const u64 b = detail ? armGetSystemTick() : 0;
     // un seul bloc : constantes de l'étage, données aplaties, décalages, plans de coupe
     struct { float o[4]; u32 dec[12]; u32 taille[56]; float point; u32 objet, vide[2]; } pousse;
-    alignas(16) u32 bases[56];
-    const u32 np = (e.i.plat * 4 + 255) & ~255u;
-    const Tranche t = Prendre(512 + np + (e.i.decales ? 256 : 0) + (e.i.plans ? 256 : 0));
+    alignas(16) u32 bases[56] = {};
+    const bool avec_bases = e.i.decales || e.suite.drapeaux & 1;
+    const u32 np = (e.suite.plat_mots * 4 + 255) & ~255u;
+    const Tranche t = Prendre(512 + np + (avec_bases ? 256 : 0) + (e.i.plans ? 256 : 0));
     const u32 vte = R[0xA206];
     pousse.o[0] = vte & 2 ? F(R[0xA110]) : 0; pousse.o[1] = vte & 8 ? F(R[0xA112]) : 0;
     pousse.o[2] = vte & 1 ? F(R[0xA10F]) : 1; pousse.o[3] = vte & 4 ? F(R[0xA111]) : 1;
     pousse.point = 1; pousse.objet = 0;
     memset(pousse.dec, 0, sizeof pousse.dec);
-    DkBufExtents sb[16];
-    u32 ns = 0;
+    DkBufExtents sb[16], ub[16];
+    u32 ns = 0, nu = 2;
+    for (auto& x : ub) x = {t.gpu, 256};
     for (u32 i = 0; i < e.i.ntampons; i++) {
         const Tampon& q = e.tampons[i];
+        const u8 sorte = e.places ? e.places[i].sorte : PLACE_SSBO;
         u32 v[4];
-        DkBufExtents x{z_jeu.gpu, 256};
-        bases[i] = 0;
+        DkBufExtents x{q.ecrit ? z_gds.gpu + 0x10000 : z_jeu.gpu, 256}; // absent : zéros en lecture, rebut en écriture
         if (q.type == 0) {
-            pousse.taille[q.unite] = 0;
+            u32 n = 0, pas = 0, pl = 0;
             if (lecture(&q.v, plat, v)) {
                 u64 ad = v[0] | (u64)(v[1] & 0xFF) << 32;
-                u32 pas = v[1] >> 16 & 0x3FFF, nr = v[2];
+                u32 nr = v[2];
+                pas = v[1] >> 16 & 0x3FFF;
                 if (q.v.post == 1) pas |= q.masque_dw1 >> 16 & 0x3FFF;
                 else if (q.v.post == 2) ad += (u64)e.i.code << 8, pas |= q.masque_dw1 >> 16 & 0x3FFF;
                 else if (q.v.post == 3) pas = 0, nr <<= q.decalage_dw2;
-                u32 n = pas ? pas * nr : nr;
+                n = pas ? pas * nr : nr;
                 if (n >= 0x80000000u) n = 64 << 20;
-                const u32 pl = n && ad ? Place(ad) : 0;
-                if (pl) {
-                    pousse.taille[q.unite] = n;
-                    if (i < 15) { bases[i] = (pl & 15) >> 2; x.addr = z_jeu.gpu + (pl & ~15u); x.size = (n + (pl & 15) + 15) & ~15u; }
-                    else bases[i] = pl >> 2;
-                    if (bases[i] && !(e.i.decales >> std::min(i, 31u) & 1) && i < 15) NonGere("base de tampon non alignée sans décalage prévu");
-                } else if (ad && n) NonGere("tampon hors de la mémoire capturée");
+                pl = n && ad ? Place(ad) : 0;
+                if (!pl && ad && n) NonGere("tampon hors de la mémoire capturée");
+            }
+            if (!pl) n = 0;
+            pousse.taille[q.unite] = e.places ? std::max(n, 4u) : n; // les shaders corrigés bornent l'index à taille - 1
+            if (sorte == PLACE_PLAT) {
+                const u32 k = std::min<u32>(e.places[i].mots, n / 4);
+                memcpy(plat + e.places[i].debut, z_jeu.cpu + pl, k * 4);
+                memset(plat + e.places[i].debut + k, 0, (e.places[i].mots - k) * 4);
+            } else if (sorte == PLACE_UBO) {
+                if (pl) ub[e.places[i].fente] = {z_jeu.gpu + (pl & ~255u), (n + (pl & 255) + 255) & ~255u}, bases[i] = (pl & 255) >> 2;
+                else ub[e.places[i].fente] = {z_jeu.gpu, 256};
+                nu = std::max(nu, e.places[i].fente + 1u);
+            } else if (sorte == PLACE_FLUX) flux[e.places[i].fente] = {z_jeu.gpu + pl, pas, pl ? n : 256};
+            else if (pl) {
+                if (i < 15) { bases[i] = (pl & 15) >> 2; x.addr = z_jeu.gpu + (pl & ~15u); x.size = (n + (pl & 15) + 15) & ~15u; }
+                else bases[i] = pl >> 2;
+                if (bases[i] && !(e.i.decales >> std::min(i, 31u) & 1) && i < 15) NonGere("base de tampon non alignée sans décalage prévu");
             }
         } else if (q.type == 2) x = {z_table.gpu, sizeof table};
         else if (q.type == 3) x = {z_jeu.gpu, z_jeu.taille};
@@ -550,10 +632,10 @@ static void Lier(const Etage& e, const u32* ud, DkStage st, u32* empreinte) {
     }
     if (e.i.decales >> 31) { while (ns < 16) sb[ns++] = {z_jeu.gpu, 256}; sb[15] = {z_jeu.gpu, z_jeu.taille}; }
     memcpy(t.cpu, &pousse, sizeof pousse);
-    memcpy(t.cpu + 512, plat, e.i.plat * 4);
-    DkBufExtents ub[4] = {{t.gpu, 512}, {t.gpu + 512, np}, {t.gpu, 256}, {t.gpu, 256}};
-    u32 nu = 2, at = 512 + np;
-    if (e.i.decales) { memcpy(t.cpu + at, bases, sizeof bases); ub[3] = {t.gpu + at, 256}; at += 256; nu = 4; }
+    memcpy(t.cpu + 512, plat, e.suite.plat_mots * 4);
+    ub[0] = {t.gpu, 512}, ub[1] = {t.gpu + 512, np};
+    u32 at = 512 + np;
+    if (avec_bases) { memcpy(t.cpu + at, bases, sizeof bases); ub[3] = {t.gpu + at, 256}; at += 256; nu = std::max(nu, 4u); }
     if (e.i.plans) { memcpy(t.cpu + at, &R[0xA16F], 96); ub[2] = {t.gpu + at, 256}; nu = std::max(nu, 3u); }
     dkCmdBufBindUniformBuffers(cmd, st, 0, ub, nu);
     if (ns) dkCmdBufBindStorageBuffers(cmd, st, 0, sb, ns);
@@ -608,6 +690,17 @@ static struct { u32 cle_cible[8], melange[8], prof[8], raster[6], vue[16]; int v
 static void Oublier() { memset(&lie, 0xFF, sizeof lie); }
 template <int N> static bool Change(u32 (&a)[N], const u32 (&b)[N]) { if (!memcmp(a, b, sizeof b)) return false; memcpy(a, b, sizeof b); n_etats++; return true; }
 
+static u32 options;
+enum { O_FILE = 1, O_LEGERES = 2, O_TISSU_GROUPE = 4, O_COMPRESSION = 8, O_960 = 16, O_TISSU = 32, O_OMBRES = 64, O_AO = 128, O_FIN = 256 };
+// Ce qu'un levier saute dans chaque scène, et ce qui prend la place du résultat : une surface effacée, ou le groupe
+// d'avant qui dessine dans `vers` au lieu de `cible`
+struct Levier { u32 option; u16 de, a; s8 cible, vers, vide; float valeur, alpha; };
+struct Reglages { const char* scene; u16 tissu_de, tissu_a; s8 ombres; Levier l[8]; };
+static const Reglages reglages[2] = {
+    {"uni", 1, 6, 3, {{O_AO, 36, 38, -1, -1, 9, 1, 1}, {O_AO, 41, 43, -1, -1, 13, 1, 1}, {O_FIN, 106, 109, -1, -1, 34, 0, 0}, {O_FIN, 111, 112, 37, 39, -1, 0, 0}, {O_FIN, 113, 114, -1, -1, 41, 0, 1}}},
+    {"mil", 9, 10, -1, {{O_AO, 31, 33, -1, -1, 13, 1, 1}, {O_AO, 36, 38, -1, -1, 17, 1, 1}, {O_FIN, 104, 107, -1, -1, 37, 0, 0}, {O_FIN, 109, 110, 40, 42, -1, 0, 0}, {O_FIN, 111, 112, -1, -1, 44, 0, 1}}},
+};
+static const Reglages* ici;
 static bool Etat(const Passe& p, bool* egal, bool* peut_tot) {
     const u32 mode = R[0xA202] >> 4 & 7, dc = R[0xA200], zi = R[0xA010];
     const u32 masque = mode ? R[0xA08E] : 0;
@@ -618,6 +711,7 @@ static bool Etat(const Passe& p, bool* egal, bool* peut_tot) {
         if (i > 1) { NonGere("cible de couleur %u", i); continue; }
         ic[i] = ChercherCible((u64)R[0xA318 + 15 * i] << 8);
         if (ic[i] < 0) { NonGere("cible de couleur inconnue 0x%x00", R[0xA318 + 15 * i]); return false; }
+        if (ici) for (auto& l : ici->l) if (l.option & options && l.cible == ic[i] && l.vers != l.cible && p.groupe + 1 == l.de) ic[i] = l.vers;
         nc = i + 1;
     }
     const bool dt = (dc >> 1 & 1) && (zi & 3), stt = (dc & 1) && (R[0xA011] & 1);
@@ -642,7 +736,7 @@ static bool Etat(const Passe& p, bool* egal, bool* peut_tot) {
         dkCmdBufBindRenderTargets(cmd, pv, nc, iz >= 0 ? &v[2] : nullptr);
     }
     if (p.drapeaux & (F_EFFACE_COUL | F_EFFACE_PROF | F_EFFACE_STENCIL)) {
-        const DkScissor tout{0, 0, ref.i.largeur, ref.i.hauteur};
+        const DkScissor tout{0, 0, ref.l, ref.h};
         dkCmdBufSetScissors(cmd, 0, &tout, 1);
         lie.vue[0] = ~0u;
         DkColorWriteState cw;
@@ -718,10 +812,11 @@ static bool Etat(const Passe& p, bool* egal, bool* peut_tot) {
         if (!(clip >> 19 & 1)) NonGere("espace de découpe -w..w");
         if (pc >> 11 & 7) NonGere("décalage de polygone");
     }
-    const u32 kv[16] = {R[0xA10F], R[0xA110], R[0xA111], R[0xA112], R[0xA113], R[0xA114], R[0xA00C], R[0xA00D], R[0xA080], R[0xA081], R[0xA082], R[0xA090], R[0xA091], R[0xA094], R[0xA095], (u32)hors | ref.i.largeur << 1 | ref.i.hauteur << 16};
+    const u32 kv[16] = {R[0xA10F], R[0xA110], R[0xA111], R[0xA112], R[0xA113], R[0xA114], R[0xA00C], R[0xA00D], R[0xA080], R[0xA081], R[0xA082], R[0xA090], R[0xA091], R[0xA094], R[0xA095], (u32)hors | ref.l << 1 | ref.h << 16};
     if (Change(lie.vue, kv)) {
         DkViewport vp{0, 0, 16384, 16384, zo, zo + zs};
         if (!hors) vp = {xo - fabsf(xs), yo - fabsf(ys), 2 * fabsf(xs), 2 * fabsf(ys), zo, zo + zs};
+        vp.x *= ref.ech, vp.y *= ref.ech, vp.width *= ref.ech, vp.height *= ref.ech;
         const DkViewportSwizzle sw{DkSwizzle_PositiveX, renverse ? DkSwizzle_NegativeY : DkSwizzle_PositiveY, DkSwizzle_PositiveZ, DkSwizzle_PositiveW};
         dkCmdBufSetViewports(cmd, 0, &vp, 1);
         dkCmdBufSetViewportSwizzles(cmd, 0, &sw, 1);
@@ -734,6 +829,7 @@ static bool Etat(const Passe& p, bool* egal, bool* peut_tot) {
         couper(R[0xA00C], R[0xA00D]); couper(R[0xA081], R[0xA082]); couper(R[0xA090], R[0xA091]);
         if (R[0xA292] >> 1 & 1) couper(R[0xA094], R[0xA095]);
         if (R[0xA080] && !(R[0xA081] >> 31)) NonGere("décalage de fenêtre");
+        x0 = (int)(x0 * ref.ech), y0 = (int)(y0 * ref.ech), x1 = (int)ceilf(x1 * ref.ech), y1 = (int)ceilf(y1 * ref.ech);
         const DkScissor s{(u32)x0, (u32)y0, (u32)std::max(0, x1 - x0), (u32)std::max(0, y1 - y0)};
         dkCmdBufSetScissors(cmd, 0, &s, 1);
     }
@@ -770,16 +866,41 @@ static bool Attributs(const Etage& e, const u32* ud) {
     return true;
 }
 
+static void Champs(const Etage& e) {
+    static const u8 tailles[5] = {0, DkVtxAttribSize_1x32, DkVtxAttribSize_2x32, DkVtxAttribSize_3x32, DkVtxAttribSize_4x32};
+    DkVtxAttribState at[16];
+    DkVtxBufferState bs[16];
+    DkBufExtents bx[16];
+    u32 nb = 0;
+    memset(at, 0, sizeof at);
+    for (u32 i = 0; i < e.suite.nchamps; i++) {
+        const ChampInfo& c = e.champs[i];
+        at[i].bufferId = c.fente;
+        at[i].offset = c.decalage;
+        at[i].size = (DkVtxAttribSize)tailles[c.composantes];
+        at[i].type = c.entier ? DkVtxAttribType_Uint : DkVtxAttribType_Float;
+        nb = std::max(nb, c.fente + 1u);
+    }
+    for (u32 i = 0; i < nb; i++) bs[i] = {flux[i].pas, 0}, bx[i] = {flux[i].adresse, flux[i].taille};
+    dkCmdBufBindVtxAttribState(cmd, at, e.suite.nchamps);
+    dkCmdBufBindVtxBufferState(cmd, bs, nb);
+    dkCmdBufBindVtxBuffers(cmd, 0, bx, nb);
+}
+
+static bool copie_en_cours;       // dkCmdBufCopyImage passe par le moteur de copie, que l'attente du moteur 3D ne couvre pas
 static void Barriere() {
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    // la mémoire du jeu et les surfaces ne sortent pas du L2 du GPU : l'attente et le cache des textures suffisent
+    if (options & O_LEGERES && !copie_en_cours) dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+    else dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    copie_en_cours = false;
     n_barrieres++;
 }
 
 static u64 base_index;
 static u32 type_index, instances = 1;
 static void Dessiner(const Passe& p, u32 op, const u32* w) {
-    const Etage& vs = etages[p.vs];
-    const Etage* ps = p.ps >= 0 ? &etages[p.ps] : nullptr;
+    const Etage& vs = E(p.vs);
+    const Etage* ps = p.ps >= 0 ? &E(p.ps) : nullptr;
     const u64 a = detail ? armGetSystemTick() : 0;
     bool egal, peut_tot;
     if (!Etat(p, &egal, &peut_tot)) return;
@@ -788,14 +909,15 @@ static void Dessiner(const Passe& p, u32 op, const u32* w) {
         const DkShader* s[2] = {&vs.shader, ps ? (tot ? &ps->tot : &ps->shader) : nullptr};
         dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, s, ps ? 2 : 1);
         lie.vs = p.vs; lie.ps = p.ps; lie.tot = tot;
-        if (!vs.i.nattributs) dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+        if (!vs.i.nattributs && !vs.suite.nchamps) dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     }
     if (detail) t_etat += armGetSystemTick() - a;
     u32 h = 0;
-    Lier(vs, &R[0x2C4C], DkStage_Vertex, &h);
-    if (ps) Lier(*ps, &R[0x2C0C], DkStage_Fragment, &h);
+    Lier(vs, &R[0x2C4C], DkStage_Vertex, &h, (&p - passes.data()) * 2);
+    if (ps) Lier(*ps, &R[0x2C0C], DkStage_Fragment, &h, (&p - passes.data()) * 2 + 1);
     if (verifier && h != p.mots_verif) verifs_ko++;
     if (vs.i.nattributs && !Attributs(vs, &R[0x2C4C])) return;
+    if (vs.suite.nchamps) Champs(vs);
     const DkPrimitive prim = R[0xC242] == 19 ? DkPrimitive_Quads : R[0xC242] == 4 ? DkPrimitive_Triangles : R[0xC242] == 6 ? DkPrimitive_TriangleStrip : DkPrimitive_Triangles;
     if (R[0xC242] != 19 && R[0xC242] != 4 && R[0xC242] != 6) NonGere("primitive %u", R[0xC242]);
     if (op == 0x35) {
@@ -809,14 +931,14 @@ static void Dessiner(const Passe& p, u32 op, const u32* w) {
 }
 
 static void Calculer(const Passe& p, const u32* cs, const u32* w) {
-    const Etage& e = etages[p.vs];
+    const Etage& e = E(p.vs);
     if (lie.vs != -2 - p.vs) {
         const DkShader* s = &e.shader;
         dkCmdBufBindShaders(cmd, DkStageFlag_Compute, &s, 1);
         // les étages graphiques restent liés à part
     }
     u32 h = 0;
-    Lier(e, cs + 0x40, DkStage_Compute, &h);
+    Lier(e, cs + 0x40, DkStage_Compute, &h, (&p - passes.data()) * 2);
     if (verifier && h != p.mots_verif) verifs_ko++;
     dkCmdBufDispatchCompute(cmd, w[1], w[2], w[3]);
     n_calculs++;
@@ -837,6 +959,33 @@ static void EtatInitial() {
     Oublier();
 }
 
+static void CopierSurface(int de, int vers) {
+    DkImageView a, b;
+    dkImageViewDefaults(&a, &cibles[de].image);
+    dkImageViewDefaults(&b, &cibles[vers].image);
+    const DkImageRect r{0, 0, 0, cibles[de].l, cibles[de].h, 1};
+    copie_en_cours = true;
+    Barriere();
+    dkCmdBufCopyImage(cmd, &a, &r, &b, &r, 0);
+    copie_en_cours = true;
+}
+static void Remplacer(const Levier& l) {
+    if (l.vide < 0) return;
+    const Cible& c = cibles[l.vide];
+    DkImageView v;
+    dkImageViewDefaults(&v, &c.image);
+    const DkImageView* pv = &v;
+    dkCmdBufBindRenderTargets(cmd, &pv, 1, nullptr);
+    const DkScissor tout{0, 0, c.l, c.h};
+    dkCmdBufSetScissors(cmd, 0, &tout, 1);
+    DkColorWriteState cw;
+    dkColorWriteStateDefaults(&cw);
+    dkCmdBufBindColorWriteState(cmd, &cw);
+    const float f[4] = {l.valeur, l.valeur, l.valeur, l.alpha};
+    dkCmdBufClearColor(cmd, 0, DkColorMask_RGBA, f);
+    Oublier();
+}
+
 // apres_groupe(numéro) est appelé quand un groupe vient d'être enregistré
 template <class A>
 static void Enregistrer(A&& apres_groupe) {
@@ -846,6 +995,12 @@ static void Enregistrer(A&& apres_groupe) {
     n_dessins = n_calculs = n_barrieres = n_etats = n_mots_plats = 0;
     int suivante = -1;
     u32 groupe = ~0u;
+    bool barriere_due = false;
+    u32 remplaces = 0;
+    struct Remis { const Passe* p; u32 cs[0x100], w[4]; };
+    static std::vector<Remis> remis;          // calculs de tissu qui en attendent un autre, faits après tous
+    remis.clear();
+    const auto finir_tissu = [&] { if (remis.empty()) return; Barriere(); for (auto& r : remis) Calculer(*r.p, r.cs, r.w); remis.clear(); };
     const u32 *w = pm4.data(), *fin = w + pm4.size();
     while (w < fin) {
         if (*w >> 28 == 15) { suivante = *w & 0xFFFFFF; w++; continue; }
@@ -870,18 +1025,31 @@ static void Enregistrer(A&& apres_groupe) {
             if (p.type == P_RIEN) continue;
             if (p.groupe != groupe) { if (groupe != ~0u) apres_groupe(groupe); groupe = p.groupe; }
             if (mauvais[groupe & 511]) continue;
-            if (p.drapeaux & F_BARRIERE) Barriere();
-            if (p.type == P_COPIE) {
-                DkImageView a, b;
-                dkImageViewDefaults(&a, &cibles[p.source].image);
-                dkImageViewDefaults(&b, &cibles[p.dest].image);
-                const DkImageRect r{0, 0, 0, cibles[p.source].i.largeur, cibles[p.source].i.hauteur, 1};
-                dkCmdBufCopyImage(cmd, &a, &r, &b, &r, 0);
+            const bool tissu = ici && groupe >= ici->tissu_de && groupe <= ici->tissu_a;
+            if (!tissu) finir_tissu();
+            bool saute = tissu && options & O_TISSU;
+            if (ici) for (u32 i = 0; i < 8; i++) {
+                const Levier& l = ici->l[i];
+                if (!(l.option & options) || groupe < l.de || groupe > l.a) continue;
+                if (!(remplaces >> i & 1)) remplaces |= 1u << i, Barriere(), Remplacer(l);
+                saute = barriere_due = true;
+            }
+            if (saute) { barriere_due |= p.drapeaux & F_BARRIERE; continue; }
+            const u32* sh = anneau ? C[anneau & 15] : &R[0x2E00];
+            if (tissu && options & O_TISSU_GROUPE && p.drapeaux & F_BARRIERE && p.type == P_CALCUL) {
+                Remis r{&p, {}, {q[0], q[1], q[2], q[3]}};
+                memcpy(r.cs, sh, sizeof r.cs);
+                remis.push_back(r);
                 continue;
             }
-            if (!etages[p.vs].pret || (p.ps >= 0 && !etages[p.ps].pret)) { NonGere("étage sans programme"); continue; }
+            if (p.drapeaux & F_BARRIERE || barriere_due) Barriere(), barriere_due = false;
+            if (p.type == P_COPIE) {
+                CopierSurface(p.source, p.dest);
+                continue;
+            }
+            if (!E(p.vs).pret || (p.ps >= 0 && !E(p.ps).pret)) { NonGere("étage sans programme"); continue; }
             if (p.type == P_DESSIN) Dessiner(p, op, q);
-            else if (op == 0x15) Calculer(p, anneau ? C[anneau & 15] : &R[0x2E00], q);
+            else if (op == 0x15) Calculer(p, sh, q);
             else NonGere("calcul indirect");
             continue;
         }
@@ -891,6 +1059,7 @@ static void Enregistrer(A&& apres_groupe) {
         if (anneau && base >= 0x2E00 && base < 0x2F00) { if (base + n - 2 <= 0x2F00) memcpy(&C[anneau & 15][base - 0x2E00], q + 2, (n - 2) * 4); }
         else if (base + n - 2 <= 0x10000) { u32* d = &R[base]; for (u32 i = 0; i < n - 2; i++) d[i] = q[i + 2]; }
     }
+    finir_tissu();
     if (groupe != ~0u) apres_groupe(groupe);
 }
 
@@ -900,9 +1069,21 @@ static void RemettreAZero() {
     dkCmdBufAddMemory(cmd_aux, z_desc.bloc, z_desc.taille - 0x40000, 0x40000);
     u32 at = 0;
     for (auto& r : restaure) { dkCmdBufCopyBuffer(cmd_aux, z_copie.gpu + at, z_jeu.gpu + r.offset, r.taille); at += r.taille; }
+    dkCmdBufCopyBuffer(cmd_aux, z_gds.gpu + 0x20000, z_gds.gpu, 0x10000);
     for (auto& c : cibles) {
         if (c.depart == ~0u) continue;
+        bool remplacee = false;
+        if (ici) for (auto& l : ici->l) remplacee |= l.option & options && (&c - cibles.data() == l.vide || &c - cibles.data() == l.vers);
+        if (remplacee) continue;
         DkImageView v;
+        if (c.ech != 1) {
+            DkImageView a;
+            dkImageViewDefaults(&a, &c.depart_petit);
+            dkImageViewDefaults(&v, &c.image);
+            const DkImageRect r{0, 0, 0, c.l, c.h, 1};
+            dkCmdBufCopyImage(cmd_aux, &a, &r, &v, &r, 0);
+            continue;
+        }
         dkImageViewDefaults(&v, &c.image);
         const DkCopyBuf s{z_depart.gpu + c.depart, 0, 0};
         const DkImageRect r{0, 0, 0, c.i.largeur, c.i.hauteur, c.i.couches};
@@ -956,14 +1137,14 @@ static void EcrireBmp(const char* nom, const u8* d, u32 f, u32 w, u32 h, u32 red
 }
 static bool ReleverCible(int i, u32 couche) {
     Cible& c = cibles[i];
-    if ((u64)c.i.largeur * c.i.hauteur * OctetsTexel(c.i.format) > z_lecture.taille) return false;
+    if ((u64)c.l * c.h * OctetsTexel(c.i.format) > z_lecture.taille) return false;
     dkCmdBufClear(cmd_aux);
     dkCmdBufAddMemory(cmd_aux, z_desc.bloc, z_desc.taille - 0x40000, 0x40000);
     dkCmdBufBarrier(cmd_aux, DkBarrier_Full, 0);
     DkImageView v;
     dkImageViewDefaults(&v, &c.image);
     if (c.i.couches > 1) v.type = DkImageType_2DArray, v.layerOffset = couche, v.layerCount = 1;
-    const DkImageRect r{0, 0, 0, c.i.largeur, c.i.hauteur, 1};
+    const DkImageRect r{0, 0, 0, c.l, c.h, 1};
     const DkCopyBuf d{z_lecture.gpu, 0, 0};
     dkCmdBufCopyImageToBuffer(cmd_aux, &v, &r, &d, 0);
     dkCmdBufBarrier(cmd_aux, DkBarrier_Full, DkInvalidateFlags_L2Cache);
@@ -993,39 +1174,76 @@ static bool OuvrirEcran() {
     chaine = dkSwapchainCreate(&m);
     return chaine != nullptr;
 }
-static void Progression(float f) { // barre blanche sur fond gris pendant le chargement
-    const int s = dkQueueAcquireImage(file_gpu, chaine);
+// Texte : la police 16x16 de la console de libnx (code page 437), agrandie
+static u32 toile[1280 * 720];
+static Zone z_toile;
+static void Rectangle(u32 x, u32 y, u32 l, u32 h, u32 c) { for (u32 j = y; j < std::min(720u, y + h); j++) for (u32 i = x; i < std::min(1280u, x + l); i++) toile[j * 1280 + i] = c; }
+static void Texte(u32 x, u32 y, u32 taille, u32 couleur, const char* f, ...) { // taille en demi-police : 1 = 8x8, 2 = 16x16
+    static const struct { u16 u; u8 c; } accents[] = {{0xE9, 0x82}, {0xE8, 0x8A}, {0xEA, 0x88}, {0xE0, 0x85}, {0xE2, 0x83}, {0xE7, 0x87}, {0xEE, 0x8C}, {0xF4, 0x93}, {0xF9, 0x97}, {0xFB, 0x96}, {0xC9, 0x90}};
+    char b[256];
+    va_list a;
+    va_start(a, f);
+    vsnprintf(b, sizeof b, f, a);
+    va_end(a);
+    const ConsoleFont& p = consoleGetDefault()->font;
+    const u16* g = (const u16*)p.gfx;
+    for (const u8* s = (const u8*)b; *s; s++, x += 8 * taille) {
+        u32 c = *s;
+        if (c >= 0xC0 && s[1]) { const u32 u = (c & 31) << 6 | (*++s & 63); c = '?'; for (auto& q : accents) if (q.u == u) c = q.c; }
+        if (c < p.asciiOffset || c >= (u32)p.asciiOffset + p.numChars) continue;
+        const u16* d = g + (c - p.asciiOffset) * p.tileHeight;
+        for (u32 j = 0; j < p.tileHeight * taille / 2; j++) for (u32 i = 0; i < p.tileWidth * taille / 2; i++)
+            if (d[j * 2 / taille] >> (p.tileWidth - 1 - i * 2 / taille) & 1 && x + i < 1280 && y + j < 720) toile[(y + j) * 1280 + x + i] = couleur;
+    }
+}
+constexpr u32 NOIR = 0xFF000000, BLANC = 0xFFFFFFFF, GRIS = 0xFFB0B0B0, VERT = 0xFF60E060;
+
+static bool PreparerImage(int* s) {
+    *s = dkQueueAcquireImage(file_gpu, chaine);
     dkCmdBufClear(cmd_aux);
     dkCmdBufAddMemory(cmd_aux, z_desc.bloc, z_desc.taille - 0x40000, 0x40000);
+    return *s >= 0;
+}
+static void PoserToile(int s, u32 y, u32 h) { // bandeau de la toile, recopié sur l'écran
+    memcpy(z_toile.cpu + y * 5120, toile + y * 1280, h * 5120);
     DkImageView v;
     dkImageViewDefaults(&v, &ecrans[s]);
-    const DkImageView* p = &v;
-    dkCmdBufBindRenderTargets(cmd_aux, &p, 1, nullptr);
-    const float fond[4] = {0.1f, 0.1f, 0.1f, 1}, plein[4] = {0.8f, 0.8f, 0.8f, 1};
-    const DkScissor tout{0, 0, 1280, 720}, barre{140, 350, std::max(1u, (u32)(1000 * std::min(1.f, f))), 20};
-    dkCmdBufSetScissors(cmd_aux, 0, &tout, 1);
-    dkCmdBufClearColor(cmd_aux, 0, 15, fond);
-    dkCmdBufSetScissors(cmd_aux, 0, &barre, 1);
-    dkCmdBufClearColor(cmd_aux, 0, 15, plein);
+    const DkCopyBuf d{z_toile.gpu + y * 5120, 0, 0};
+    const DkImageRect r{0, y, 0, 1280, h, 1};
+    dkCmdBufCopyBufferToImage(cmd_aux, &d, &v, &r, 0);
+}
+static char titre[128] = "Démarrage", reste[128];
+static void Progression(float f) {
+    Rectangle(0, 0, 1280, 720, 0xFF181818);
+    Texte(140, 250, 4, BLANC, "%s", titre);
+    Texte(140, 420, 2, GRIS, "Ne touche à rien : tout s'enchaîne seul.");
+    Texte(140, 450, 2, GRIS, "À la fin, l'écran affichera TERMINÉ.");
+    Rectangle(140, 350, 1000, 20, 0xFF404040);
+    Rectangle(140, 350, (u32)(1000 * std::min(1.f, f)), 20, BLANC);
+    int s;
+    if (!PreparerImage(&s)) return;
+    PoserToile(s, 0, 720);
     Envoyer(cmd_aux, true);
     dkQueuePresentImage(file_gpu, chaine, s);
 }
-static void Montrer(int cible) {
-    const int s = dkQueueAcquireImage(file_gpu, chaine);
-    dkCmdBufClear(cmd_aux);
-    dkCmdBufAddMemory(cmd_aux, z_desc.bloc, z_desc.taille - 0x40000, 0x40000);
+static void Montrer(int cible, float f) {
+    int s;
+    if (!PreparerImage(&s)) return;
     DkImageView a, b;
     dkImageViewDefaults(&b, &ecrans[s]);
-    Cible& c = cibles[cible];
+    b.format = DkImageFormat_BGRA8_Unorm; // tampon d'écran de la PS4, A2R10G10B10 : rouge et bleu échangés
+    const Cible& c = cibles[cible];
     dkImageViewDefaults(&a, &c.image);
-    if ((u32)cible == tete.cible_finale) b.format = DkImageFormat_BGRA8_Unorm; // tampon d'écran de la PS4, A2R10G10B10 : rouge et bleu échangés
-    if (c.profondeur) { const float n[4] = {0.2f, 0, 0.2f, 1}; const DkImageView* q = &b; dkCmdBufBindRenderTargets(cmd_aux, &q, 1, nullptr); dkCmdBufClearColor(cmd_aux, 0, 15, n); }
-    else {
-        dkCmdBufBarrier(cmd_aux, DkBarrier_Full, DkInvalidateFlags_Image);
-        const DkImageRect r{0, 0, 0, c.i.largeur, c.i.hauteur, 1}, e{0, 0, 0, 1280, 720, 1};
-        dkCmdBufBlitImage(cmd_aux, &a, &r, &b, &e, DkBlitFlag_FilterLinear, 0);
-    }
-    Envoyer(cmd_aux, true); // cmd_aux ressert tout de suite
+    dkCmdBufBarrier(cmd_aux, DkBarrier_Full, DkInvalidateFlags_Image);
+    const DkImageRect r{0, 0, 0, c.l, c.h, 1}, e{0, 0, 0, 1280, 720, 1};
+    dkCmdBufBlitImage(cmd_aux, &a, &r, &b, &e, DkBlitFlag_FilterLinear, 0);
+    dkCmdBufBarrier(cmd_aux, DkBarrier_Full, DkInvalidateFlags_Image);
+    Rectangle(0, 0, 1280, 64, NOIR);
+    Texte(16, 6, 2, BLANC, "%s", titre);
+    Texte(16, 30, 2, GRIS, "%s", reste);
+    Rectangle(0, 56, (u32)(1280 * std::min(1.f, f)), 8, VERT);
+    PoserToile(s, 0, 64);
+    Envoyer(cmd_aux, true);
     dkQueuePresentImage(file_gpu, chaine, s);
 }
 
@@ -1040,7 +1258,6 @@ static bool Continuer() {
     return true;
 }
 static double Mediane(std::vector<double> v) { if (v.empty()) return 0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
-static double Centile(std::vector<double> v, double c) { if (v.empty()) return 0; std::sort(v.begin(), v.end()); return v[std::min(v.size() - 1, (size_t)(v.size() * c))]; }
 
 static void Description(u32 g, char* o, size_t n) {
     u32 k = 0, premiere = 0;
@@ -1048,7 +1265,6 @@ static void Description(u32 g, char* o, size_t n) {
     for (size_t i = 0; i < passes.size(); i++) if (passes[i].type != P_RIEN && passes[i].groupe == g) { if (!p) p = &passes[i], premiere = i; k++; }
     snprintf(o, n, "groupe %3u, passes %4u et suivantes : %4u %s", g, premiere, k, !p ? "?" : p->type == P_DESSIN ? "dessins" : p->type == P_COPIE ? "copie de surface" : "calculs");
 }
-
 static void Memoire(const char* quand) {
     u64 total = 0;
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -1056,144 +1272,297 @@ static void Memoire(const char* quand) {
     Dire("mémoire %s : %lu Mio donnés au programme, %lu Mio de tas utilisés", quand, total >> 20, (u64)m.uordblks >> 20);
 }
 
-static void Rejouer() {
-    // 1. groupe par groupe : une erreur du GPU désigne son groupe, qui est ensuite sauté
-    mkdir(DOSSIER "etapes", 0777);
-    int essais = 0;
-    verifier = true;
-encore:
+// ---------------------------------------------------------------- variantes
+struct Variante { const char *nom, *court; u32 jeu, options, gpu; };
+constexpr u32 SANS = O_FILE | O_LEGERES | O_TISSU_GROUPE, CHANGE = O_TISSU | O_OMBRES | O_AO | O_FIN | O_960;
+static const Variante variantes[] = {
+    {"Référence, version du premier essai", "référence", JEU_ORIGINE, 0, 768},
+    {"File agrandie, barrières légères", "file et barrières", JEU_ORIGINE, O_FILE | O_LEGERES, 768},
+    {"+ shaders corrigés", "+ shaders", JEU_CORRIGE, O_FILE | O_LEGERES, 768},
+    {"+ tissu regroupé", "+ tissu regroupé", JEU_CORRIGE, SANS, 768},
+    {"+ surfaces comprimées", "+ compression", JEU_CORRIGE, SANS | O_COMPRESSION, 768},
+    {"Shaders corrigés, lectures LDG", "lectures LDG", JEU_LDG, SANS, 768},
+    {"Change l'image : tissu et cheveux figés", "tissu figé", JEU_CORRIGE, SANS | O_TISSU, 768},
+    {"Change l'image : ombres en demi-taille", "ombres réduites", JEU_CORRIGE, SANS | O_OMBRES, 768},
+    {"Change l'image : sans occlusion ambiante", "sans occlusion", JEU_CORRIGE, SANS | O_AO, 768},
+    {"Change l'image : sans effets de fin", "sans effets de fin", JEU_CORRIGE, SANS | O_FIN, 768},
+    {"Change l'image : rendu en 960x540", "960x540", JEU_960, SANS | O_960, 768},
+    {"Tous les leviers ensemble", "tous les leviers", JEU_960, SANS | CHANGE, 768},
+    {"921 MHz, image intacte", "intacte à 921", JEU_CORRIGE, SANS, 921},
+    {"921 MHz, tous les leviers", "leviers à 921", JEU_960, SANS | CHANGE, 921},
+    {"921 MHz, tous les leviers, surfaces comprimées", "leviers+compr. 921", JEU_960, SANS | CHANGE | O_COMPRESSION, 921},
+};
+constexpr u32 NV = sizeof variantes / sizeof variantes[0];
+struct Mesure { double gpu, cpu; bool faite, erreur; };
+static Mesure mesures[2][NV];
+
+static bool Activer(const Variante& v) {
+    dkQueueWaitIdle(file_gpu);
+    static bool grande;
+    const bool g = v.options & O_FILE;
+    if (g != grande || file_perdue) {
+        dkQueueDestroy(file_gpu);
+        if (!OuvrirFile(g)) { Dire("la file du GPU ne se rouvre pas"); return false; }
+        grande = g;
+    }
+    options = v.options;
+    jeu = v.jeu;
+    const bool comp = v.options & O_COMPRESSION;
+    for (size_t i = 0; i < cibles.size(); i++) {
+        Cible& c = cibles[i];
+        const bool ecran = i == tete.cible_finale;
+        const bool reductible = c.i.largeur == 1280 && c.i.hauteur == 720 && !c.i.stockage && c.i.format != DkImageFormat_RG11B10_Float && !ecran;
+        c.ech = reductible && v.options & O_960 ? 0.75f : ici && (int)i == ici->ombres && v.options & O_OMBRES ? 0.5f : 1;
+        c.l = (u32)(c.i.largeur * c.ech), c.h = (u32)(c.i.hauteur * c.ech);
+        const bool cc = comp && !c.i.stockage && !ecran;
+        if (c.ech == 1) { FormerCible(c, &c.image, &c.plein, c.l, c.h, cc); continue; }
+        if (c.depart != ~0u) { // contenu de départ réduit, par l'image pleine
+            DkImage plein;
+            FormerCible(c, &plein, &c.plein, c.i.largeur, c.i.hauteur, false);
+            FormerCible(c, &c.depart_petit, &c.zone_depart, c.l, c.h, false);
+            dkCmdBufClear(cmd_aux);
+            dkCmdBufAddMemory(cmd_aux, z_desc.bloc, z_desc.taille - 0x40000, 0x40000);
+            DkImageView a, b;
+            dkImageViewDefaults(&a, &plein), dkImageViewDefaults(&b, &c.depart_petit);
+            const DkCopyBuf s{z_depart.gpu + c.depart, 0, 0};
+            const DkImageRect r{0, 0, 0, c.i.largeur, c.i.hauteur, 1}, q{0, 0, 0, c.l, c.h, 1};
+            dkCmdBufCopyBufferToImage(cmd_aux, &s, &a, &r, 0);
+            dkCmdBufBarrier(cmd_aux, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            dkCmdBufBlitImage(cmd_aux, &a, &r, &b, &q, DkBlitFlag_FilterLinear, 0);
+            dkCmdBufBarrier(cmd_aux, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            Envoyer(cmd_aux, true);
+        }
+        FormerCible(c, &c.image, &c.petit, c.l, c.h, cc);
+    }
+    Descripteurs();
+    if (nx_clock_get_mhz(1) && nx_clock_get_mhz(1) != v.gpu) { // le gestionnaire de fréquences n'applique la demande qu'à son prochain passage
+        nx_clock_set_mhz(1, v.gpu);
+        for (int i = 0; i < 10 && nx_clock_get_mhz(1) != v.gpu; i++) svcSleepThread(emulateur ? 1000000 : 600000000ull);
+        if (nx_clock_get_mhz(1) != v.gpu) Dire("GPU demandé à %u MHz, obtenu %u MHz", v.gpu, nx_clock_get_mhz(1));
+    }
+    return !file_perdue;
+}
+
+// Le tissu calculé ici, comparé à celui du Mac et à celui des autres images
+struct Tissu { std::vector<u64> empreintes; float pire; u32 tampon, passe, hors; };
+static void ReleverTissu(Tissu* t) {
+    if (attendus.empty() || options & O_TISSU) return;
+    dkCmdBufClear(cmd_aux);
+    dkCmdBufAddMemory(cmd_aux, z_desc.bloc, z_desc.taille - 0x40000, 0x40000);
+    u32 at = 0;
+    for (auto& r : attendus) { if (const u32 p = Place(r.a.adresse)) dkCmdBufCopyBuffer(cmd_aux, z_jeu.gpu + p, z_lecture.gpu + at, r.a.taille); at += (r.a.taille + 255) & ~255u; }
+    dkCmdBufBarrier(cmd_aux, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    Envoyer(cmd_aux, true);
+    std::vector<u32> d(at / 4);
+    memcpy(d.data(), z_lecture.cpu, at);
+    u64 h = 0xcbf29ce484222325ull;
+    at = 0;
+    u32 hors = 0;
+    for (auto& r : attendus) {
+        const u32* m = (const u32*)r.d;
+        for (u32 i = 0; i < r.a.taille / 4; i++) {
+            const u32 x = d[at / 4 + i];
+            h = (h ^ x) * 0x100000001b3ull;
+            const float a = F(x), b = F(m[i]);
+            if (!(fabsf(b) < 1e5f) || (m[i] && fabsf(b) < 1e-6f)) continue; // ni position ni vitesse
+            const float e = fabsf(a - b);
+            if (!(e < 1e30f) || e > 0.02f) hors++;
+            if (!(e <= t->pire)) t->pire = e, t->tampon = r.a.tampon, t->passe = r.a.passe;
+        }
+        at += (r.a.taille + 255) & ~255u;
+    }
+    t->hors = std::max(t->hors, hors);
+    t->empreintes.push_back(h);
+}
+
+// Le GPU s'est arrêté : groupe par groupe, pour nommer le fautif
+static void Diagnostiquer(const Variante& v) {
+    if (!Activer(v)) return;
+    snprintf(ou_en_est, sizeof ou_en_est, "diagnostic");
     RemettreAZero();
     CommencerCommandes();
     EtatInitial();
-    snprintf(ou_en_est, sizeof ou_en_est, "premier passage");
-    verifs_ko = 0;
-    bool repartir = false;
+    bool vu = false;
     Enregistrer([&](u32 g) {
-        if (repartir) return;
-        if (!mauvais[g & 511]) {
-            Barriere();
-            Envoyer(cmd, true);
-            if (file_perdue) {
-                char d[128];
-                Description(g, d, sizeof d);
-                Dire("LE GPU S'ARRÊTE sur %s ; groupe sauté", d);
-                mauvais[g & 511] = true;
-                repartir = true;
-                return;
-            }
-            // le contenu de la première cible, en petit, après chaque groupe
-            const u32 *kc = lie.cle_cible;
-            const Passe* p = nullptr;
-            u32 num = 0;
-            for (size_t i = 0; i < passes.size(); i++) if (passes[i].type != P_RIEN && passes[i].groupe == g) p = &passes[i], num = i;
-            int c = -1;
-            if (p && p->type == P_DESSIN) c = kc[0] != ~0u ? (int)kc[0] : (int)kc[2];
-            else if (p && p->type == P_COPIE) c = p->dest;
-            else if (p) { const Etage& e = etages[p->vs]; if (e.i.nstockage) c = -2; }
-            if (c >= 0 && (u32)c < cibles.size() && ReleverCible(c, kc[3] & 7)) {
-                char nom[128];
-                snprintf(nom, sizeof nom, DOSSIER "etapes/p%05u_g%03u_c%02d.bmp", num, g, c);
-                EcrireBmp(nom, z_lecture.cpu, cibles[c].i.format, cibles[c].i.largeur, cibles[c].i.hauteur, cibles[c].i.largeur >= 640 ? cibles[c].i.largeur / 640 * 2 : 1);
-            }
-        }
+        if (vu) { CommencerCommandes(); return; }
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        Envoyer(cmd, true);
+        if (file_perdue) { char d[128]; Description(g, d, sizeof d); Dire("LE GPU S'ARRÊTE sur %s", d); vu = true; }
         CommencerCommandes();
         EtatInitial();
     });
-    if (repartir) {
-        dkQueueDestroy(file_gpu);
-        if (++essais > 24 || !OuvrirFile()) { Dire("abandon : trop de groupes mettent le GPU en erreur"); return; }
-        goto encore;
-    }
-    verifier = false;
-    Dire("premier passage fini : %u dessins, %u calculs, %u barrières, %u changements d'état, %u mots de tables lus, %u passes aux tables différentes de la capture", n_dessins, n_calculs, n_barrieres, n_etats, n_mots_plats, verifs_ko);
-    for (auto& c : non_gere) Dire("  non géré : %6u x %s (première fois passe %u)", c.n, c.quoi, c.passe);
-    if (ReleverCible(tete.cible_finale, 0)) EcrireBmp(DOSSIER "image.bmp", z_lecture.cpu, BGR10A2, 1280, 720, 1), Dire("image écrite : image.bmp");
-    for (size_t i = 0; i < cibles.size(); i++) if (ReleverCible(i, 0)) {
-        char nom[128];
-        snprintf(nom, sizeof nom, DOSSIER "etapes/fin_c%02zu.bmp", i);
-        EcrireBmp(nom, z_lecture.cpu, cibles[i].i.format, cibles[i].i.largeur, cibles[i].i.hauteur, cibles[i].i.largeur >= 640 ? 2 : 1);
-        if (bruts) { // bruts.txt : les octets de chaque surface, pour chercher une différence sur le Mac
-            snprintf(nom, sizeof nom, DOSSIER "etapes/fin_c%02zu.raw", i);
-            if (FILE* g = fopen(nom, "wb")) fwrite(z_lecture.cpu, OctetsTexel(cibles[i].i.format), cibles[i].i.largeur * cibles[i].i.hauteur, g), fclose(g);
-        }
-    }
-    Memoire("après le premier passage");
-    for (int i = 0; i < 8; i++) Dire("  %-34s %8.1f Mio", usages[i], octets_gpu[i] / 1048576.0);
-    Dire("  à compter pour le portage, sans la mémoire du jeu : %.1f Mio (textures, surfaces, code et tampons réellement remplis)", (octets_gpu[2] + octets_gpu[3] + code_pris + 2 * anneau_pris) / 1048576.0);
-    Dire("  dans ces blocs : code %.2f Mio, tampons par image %.2f Mio", code_pris / 1048576.0, anneau_pris / 1048576.0);
+}
 
-    // 2. mesures : image entière, puis repères par groupe, puis détail processeur
-    const u32 ngroupes = tete.npasses ? passes.back().groupe + 1 : 0;
-    std::vector<double> cpu, gpu, cpu2;
+static u32 fait, a_faire;
+static bool Mesurer(u32 scene, u32 nv) { // faux : arrêt demandé
+    const Variante& v = variantes[nv];
+    Mesure& m = mesures[scene][nv];
+    const u64 t0 = armGetSystemTick();
+    snprintf(titre, sizeof titre, "%s, %u sur %u : %s", scene ? "Boston" : "Université", nv + 1, NV, v.nom);
+    snprintf(ou_en_est, sizeof ou_en_est, "%s, variante %u", ici ? ici->scene : "?", nv + 1);
+    non_gere.clear();
+    Dire("VARIANTE %u sur %s : %s", nv + 1, scene ? "Boston" : "l'université", v.nom);
+    if (!Activer(v)) { m.erreur = true; return true; }
+    const u32 rodage = emulateur ? 1 : 3, entieres = emulateur ? 1 : 30, detaillees = emulateur ? 1 : 8;
+    std::vector<double> cpu, enr, gpu;
     std::vector<std::vector<double>> parg(512);
-    double d_plat = 0, d_liaisons = 0, d_etat = 0, d_total = 0;
-    bool fini = false;
-    int montre = tete.cible_finale;
-    for (u32 it = 0;; it++) {
-        if (!Continuer()) break;
-        const u64 bas = padGetButtonsDown(&pad);
-        if (bas & HidNpadButton_R) montre = (montre + 1) % cibles.size();
-        if (bas & HidNpadButton_L) montre = (montre + cibles.size() - 1) % cibles.size();
-        if (bas & HidNpadButton_Y) sans_biais = !sans_biais, Dire("égalité de profondeur %s", sans_biais ? "stricte" : "avec biais");
-        const u32 e = emulateur ? 20 : 1; // l'émulateur met plusieurs secondes par image
-        const int phase = it < 20 / e ? 0 : it < 140 / e ? 1 : it < 180 / e ? 2 : it < 200 / e ? 3 : 4;
-        snprintf(ou_en_est, sizeof ou_en_est, "mesure %u", it);
+    Tissu tissu{};
+    for (u32 it = 0; it < rodage + entieres + detaillees; it++) {
+        if (!Continuer()) return false;
+        const bool par_groupe = it >= rodage + entieres;
+        verifier = it == 0;
+        verifs_ko = 0;
         RemettreAZero();
-        detail = phase == 3;
-        t_plat = t_liaisons = t_etat = 0;
         CommencerCommandes();
         const u64 a = armGetSystemTick();
         EtatInitial();
         Horodater(cmd, 0);
-        Enregistrer([&](u32 g) { if (phase == 2) { dkCmdBufBarrier(cmd, DkBarrier_Full, 0); Horodater(cmd, 1 + g); } });
-        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+        Enregistrer([&](u32 g) {
+            // Ryujinx ne voit pas toujours qu'une surface dessinée puis échantillonnée a changé, sauf entre deux envois
+            if (emulateur && options & O_FIN) for (auto& l : ici->l) if (l.cible >= 0 && l.de == g + 1) { dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache); Envoyer(cmd, true); ReleverCible(l.vers, 0); CommencerCommandes(); EtatInitial(); }
+            if (par_groupe) { dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache); Horodater(cmd, 1 + g); } });
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
         Horodater(cmd, 1023);
         const DkCmdList liste = dkCmdBufFinishList(cmd);
         const u64 b = armGetSystemTick();
         dkQueueSubmitCommands(file_gpu, liste);
         dkQueueFlush(file_gpu);
-        const u64 b2 = armGetSystemTick();
+        const u64 c = armGetSystemTick();
         dkQueueWaitIdle(file_gpu);
-        if (file_perdue) { Dire("la file du GPU est en erreur pendant les mesures, image %u", it); break; }
-        if (phase == 1) { cpu.push_back(Ms(b2 - a)); cpu2.push_back(Ms(b - a)); gpu.push_back((LireTemps(1023) - LireTemps(0)) / 1e6); }
-        if (phase == 2) { u64 t = LireTemps(0); u32 g0 = ~0u; for (auto& p : passes) if (p.type != P_RIEN && p.groupe != g0) { g0 = p.groupe; const u64 u = LireTemps(1 + g0); parg[g0 & 511].push_back((u - t) / 1e6); t = u; } }
-        if (phase == 3) { const double n = 20 / e; d_plat += Ms(t_plat) / n; d_liaisons += Ms(t_liaisons) / n; d_etat += Ms(t_etat) / n; d_total += Ms(b - a) / n; }
-        if (phase == 4 && !fini) {
-            fini = true;
-            Dire("RÉSULTAT processeur, thread de rendu : %.2f ms par image (médiane de %zu), 95e centile %.2f, dont enregistrement %.2f ; limite 30 ms", Mediane(cpu), cpu.size(), Centile(cpu, 0.95), Mediane(cpu2));
-            Dire("RÉSULTAT GPU : %.2f ms par image (médiane), 95e centile %.2f ; limite 33 ms", Mediane(gpu), Centile(gpu, 0.95));
-            Dire("horloges : processeur %u MHz, GPU %u MHz, mémoire %u MHz", nx_clock_get_mhz(0), nx_clock_get_mhz(1), nx_clock_get_mhz(2));
-            Dire("détail processeur, chronomètres compris : %.2f ms, dont tables de ressources %.2f, liaisons %.2f, état %.2f, reste (PM4, dessins) %.2f", d_total, d_plat, d_liaisons, d_etat, d_total - d_plat - d_liaisons - d_etat);
-            double somme = 0;
-            for (u32 g = 0; g < 512 && g < ngroupes + 1; g++) {
-                if (parg[g].empty()) continue;
-                char d[128];
-                Description(g, d, sizeof d);
-                const double m = Mediane(parg[g]);
-                somme += m;
-                Dire("  GPU %7.3f ms  %s", m, d);
+        if (file_perdue) { m.erreur = true; Dire("  le GPU s'est arrêté, image %u", it); Diagnostiquer(v); return true; }
+        if (it == 0) {
+            Dire("  %u dessins, %u calculs, %u barrières ; %u passes aux tables différentes de la capture", n_dessins, n_calculs, n_barrieres, verifs_ko);
+            if (ReleverCible(tete.cible_finale, 0)) {
+                char nom[128];
+                snprintf(nom, sizeof nom, DOSSIER "images/%s_%02u.bmp", ici ? ici->scene : "scene", nv + 1);
+                EcrireBmp(nom, z_lecture.cpu, BGR10A2, 1280, 720, 1);
             }
-            Dire("somme des groupes : %.2f ms", somme);
-            Dire("commandes non gérées ou anormales : %zu sortes", non_gere.size());
-            for (auto& c : non_gere) Dire("  %6u x %s (première fois passe %u)", c.n, c.quoi, c.passe);
-            Dire("FINI. L et R changent la surface affichée, Y le test d'égalité de profondeur, + quitte.");
+            if (bruts) for (size_t i = 0; i < cibles.size(); i++) if (ReleverCible(i, 0)) {
+                char nom[128];
+                snprintf(nom, sizeof nom, DOSSIER "etapes/v%02u_c%02zu.bmp", nv + 1, i);
+                EcrireBmp(nom, z_lecture.cpu, cibles[i].i.format, cibles[i].l, cibles[i].h, cibles[i].l >= 640 ? 2 : 1);
+            }
         }
-        Montrer(montre);
-        if (bas & (HidNpadButton_L | HidNpadButton_R)) Dire("surface affichée : %d, %ux%u, format %u", montre, cibles[montre].i.largeur, cibles[montre].i.hauteur, cibles[montre].i.format);
+        ReleverTissu(&tissu);
+        if (it >= rodage && !par_groupe) cpu.push_back(Ms(c - a)), enr.push_back(Ms(b - a)), gpu.push_back((LireTemps(1023) - LireTemps(0)) / 1e6);
+        if (par_groupe) { u64 t = LireTemps(0); u32 g0 = ~0u; for (auto& p : passes) if (p.type != P_RIEN && p.groupe != g0) { g0 = p.groupe; const u64 u = LireTemps(1 + g0); parg[g0 & 511].push_back((u - t) / 1e6); t = u; } }
+        const float avance = (fait + (float)it / (rodage + entieres + detaillees)) / a_faire;
+        static u64 debut_mesures;
+        if (!debut_mesures) debut_mesures = armGetSystemTick();
+        const double restant = avance > 0.03f ? Ms(armGetSystemTick() - debut_mesures) / 1000 * (1 - avance) / avance : 0;
+        if (restant) snprintf(reste, sizeof reste, "Encore %d min %02d s environ. Ne touche à rien, TERMINÉ s'affichera à la fin.", (int)restant / 60, (int)restant % 60);
+        else snprintf(reste, sizeof reste, "Ne touche à rien, TERMINÉ s'affichera à la fin.");
+        Montrer(tete.cible_finale, avance);
     }
+    m = {Mediane(gpu), Mediane(cpu), true, false};
+    Dire("  RÉSULTAT %s_%02u : GPU %.2f ms, processeur %.2f ms dont enregistrement %.2f ; horloges %u/%u/%u MHz ; %.1f s", ici ? ici->scene : "?", nv + 1, m.gpu, m.cpu, Mediane(enr), nx_clock_get_mhz(0), nx_clock_get_mhz(1), nx_clock_get_mhz(2), Ms(armGetSystemTick() - t0) / 1000);
+    std::string l;
+    double somme = 0;
+    for (u32 g = 0, n = 0; g < 512; g++) if (!parg[g].empty()) {
+        const double x = Mediane(parg[g]);
+        somme += x;
+        if (x < 0.1) continue;
+        char q[32];
+        snprintf(q, sizeof q, " %u:%.2f", g, x);
+        l += q;
+        if (++n % 16 == 0) Dire("  groupes%s", l.c_str()), l.clear();
+    }
+    if (!l.empty()) Dire("  groupes%s", l.c_str());
+    Dire("  somme des groupes %.2f ms", somme);
+    if (!tissu.empreintes.empty()) {
+        const size_t n = tissu.empreintes.size();
+        std::sort(tissu.empreintes.begin(), tissu.empreintes.end());
+        const size_t d = std::unique(tissu.empreintes.begin(), tissu.empreintes.end()) - tissu.empreintes.begin();
+        Dire("  tissu : %zu résultats distincts sur %zu images ; pire écart au Mac %g (tampon %u, passe %u) ; au plus %u valeurs à plus de 0,02", d, n, tissu.pire, tissu.tampon, tissu.passe, tissu.hors);
+    }
+    for (auto& c : non_gere) Dire("  non géré : %6u x %s (première fois passe %u)", c.n, c.quoi, c.passe);
+    return true;
+}
+
+static void Liberer() {
     dkQueueWaitIdle(file_gpu);
+    for (auto b : blocs_scene) dkMemBlockDestroy(b);
+    blocs_scene.clear(), reserves_textures.clear();
+    for (auto& j : jeux) j.clear();
+    cibles.clear(), textures.clear(), passes.clear(), vues.clear(), samplers.clear(), restaure.clear(), pm4.clear(), regs_depart.clear(), attendus.clear(), plats_prets.clear(), gardes.clear();
+    memset(octets_gpu, 0, sizeof octets_gpu);
+    memset(table, 0, sizeof table);
+    code_pris = depart_pris = nb_textures_ko = plus_grand_brouillon = 0;
+    blanche_prete = false;
+    ici = nullptr;
+}
+
+static bool Scene(u32 n, const char* image, const char* shaders) { // faux : arrêt demandé
+    snprintf(titre, sizeof titre, "Chargement %s", n ? "de Boston" : "de l'université");
+    Progression(0);
+    dans_scene = true;
+    const u64 a = armGetSystemTick();
+    bool ok = Charger(image, 0, 0.95f) && Charger(shaders, 0.95f, 1);
+    if (ok) {
+        Dire("chargé en %.1f s ; %u textures sans mémoire ; brouillon demandé par les shaders %u octets ; code %.2f Mio", Ms(armGetSystemTick() - a) / 1000, nb_textures_ko, plus_grand_brouillon, code_pris / 1048576.0);
+        u32 k = 0;
+        for (auto& r : restaure) k += r.taille;
+        z_copie = Allouer(1, k + 256, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        z_table = Allouer(6, sizeof table, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        ok = z_copie.bloc && z_table.bloc;
+    }
+    if (ok) {
+        memcpy(z_table.cpu, table, sizeof table);
+        u32 at = 0;
+        for (auto& r : restaure) memcpy(z_copie.cpu + at, z_jeu.cpu + r.offset, r.taille), at += r.taille;
+        dkMemBlockFlushCpuCache(z_jeu.bloc, 0, z_jeu.taille);
+        for (auto& r : reglages) if (!strncmp(tete.scene, r.scene, 3)) ici = &r;
+        Memoire("scène chargée");
+        for (int i = 0; i < 8; i++) Dire("  %-34s %8.1f Mio", usages[i], octets_gpu[i] / 1048576.0);
+    } else { Dire("SCÈNE ABANDONNÉE : %s ou %s", image, shaders); for (auto& m : mesures[n]) m.erreur = true; }
+    bool suite = true;
+    for (u32 v = 0; ok && suite && v < NV; v++, fait++) if (!(seules && !(seules >> v & 1))) suite = Mesurer(n, v);
+    dans_scene = false;
+    Liberer();
+    return suite;
+}
+
+static void Bilan(bool complet) {
+    Dire("BILAN (GPU puis processeur, ms par image)");
+    for (u32 v = 0; v < NV; v++) Dire("  %2u %-48s université %7.2f %6.2f   Boston %7.2f %6.2f%s", v + 1, variantes[v].nom, mesures[0][v].gpu, mesures[0][v].cpu, mesures[1][v].gpu, mesures[1][v].cpu, mesures[0][v].erreur || mesures[1][v].erreur ? "   ERREUR" : "");
+    Dire(complet ? "TERMINÉ" : "ARRÊTÉ AVANT LA FIN");
+    Rectangle(0, 0, 1280, 720, NOIR);
+    Rectangle(0, 0, 1280, 150, complet ? 0xFF207020 : 0xFF204080);
+    if (complet) Texte(104, 48, 6, BLANC, "TERMINÉ, appuie sur +"); else Texte(56, 48, 6, BLANC, "ARRÊTÉ, appuie sur +");
+    Texte(60, 180, 2, GRIS, "GPU en ms par image              Université     Boston");
+    for (u32 v = 0; v < NV; v++) {
+        char q[2][16];
+        for (int i = 0; i < 2; i++) mesures[i][v].erreur ? (void)strcpy(q[i], "erreur") : mesures[i][v].faite ? (void)snprintf(q[i], 16, "%.1f", mesures[i][v].gpu) : (void)strcpy(q[i], "-");
+        Texte(60, 215 + v * 28, 2, BLANC, "%2u", v + 1);
+        Texte(110, 215 + v * 28, 2, BLANC, "%s", variantes[v].court);
+        Texte(60 + 33 * 16, 215 + v * 28, 2, VERT, "%10s", q[0]);
+        Texte(60 + 45 * 16, 215 + v * 28, 2, VERT, "%10s", q[1]);
+    }
+    if (bruts) { std::vector<u8> d(sizeof toile); memcpy(d.data(), toile, d.size()); EcrireBmp(DOSSIER "images/ecran_final.bmp", d.data(), DkImageFormat_RGBA8_Unorm, 1280, 720, 1); }
+    for (u32 i = 0; !emulateur || i < 3; i++) {
+        int s;
+        if (!PreparerImage(&s)) break;
+        PoserToile(s, 0, 720);
+        Envoyer(cmd_aux, true);
+        dkQueuePresentImage(file_gpu, chaine, s);
+        if (!Continuer()) break;
+        svcSleepThread(30000000);
+    }
 }
 
 int main(int argc, char** argv) {
     t_debut = armGetSystemTick();
     mkdir("sdmc:/switch", 0777);
     mkdir(DOSSIER, 0777);
+    mkdir(DOSSIER "images", 0777);
+    mkdir(DOSSIER "etapes", 0777);
     g_gow3_log_file = fopen(DOSSIER "journal.txt", "w");
     memset(&g_settings, 0, sizeof g_settings);
     g_settings.cpu_mhz = 1785; g_settings.gpu_mhz = 768; g_settings.mem_mhz = 1600; g_settings.clock_mode = GOW3_CLOCK_PROJECT;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
     appletSetAutoSleepDisabled(true);
+    appletSetMediaPlaybackState(true);
     Memoire("au départ");
     nx_clock_tick(nullptr, 0);
     DkDeviceMaker dm;
@@ -1205,37 +1574,28 @@ int main(int argc, char** argv) {
     cmd = dkCmdBufCreate(&cm);
     cmd_aux = dkCmdBufCreate(&cm);
     z_desc = Allouer(6, 0x40000 + 0x8000 + 0x40000, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-    if (FILE* f = fopen(DOSSIER "emulateur.txt", "r")) fclose(f), emulateur = true, Dire("réglages pour Ryujinx"); // le filtrage anisotrope y rend NaN, les copies vers une texture 3D n'y écrivent que la première tranche
+    z_gds = Allouer(6, 0x30000, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached); // GDS, rebut, zéros
+    z_cmd = Allouer(5, 24 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    z_anneau = Allouer(5, 32 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    z_reperes = Allouer(7, 1024 * sizeof(Repere), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+    z_lecture = Allouer(7, 24 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    z_toile = Allouer(7, sizeof toile, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    if (FILE* f = fopen(DOSSIER "emulateur.txt", "r")) { // réglages pour Ryujinx, avec les seules variantes à passer : un masque en hexadécimal
+        if (fscanf(f, "%x", &seules) != 1) seules = 0;
+        fclose(f), emulateur = true, Dire("réglages pour Ryujinx, variantes %x", seules);
+    }
     if (FILE* f = fopen(DOSSIER "bruts.txt", "r")) fclose(f), bruts = true;
-    if (FILE* f = fopen(DOSSIER "sans-depart.txt", "r")) fclose(f), sans_depart = true, Dire("sans contenu de départ");
-    bool ok = dev && cmd && cmd_aux && z_desc.bloc && OuvrirFile() && OuvrirEcran();
-    if (!ok) Dire("deko3d ne démarre pas");
-    const u64 a = armGetSystemTick();
-    if (ok) ok = Charger(argc > 1 && strstr(argv[1], ".tlr") ? argv[1] : DOSSIER "image.tlr");
+    const bool ok = dev && cmd && cmd_aux && z_desc.bloc && z_gds.bloc && z_cmd.bloc && z_anneau.bloc && z_reperes.bloc && z_lecture.bloc && z_toile.bloc && OuvrirFile(false) && OuvrirEcran();
     if (ok) {
-        Dire("chargé en %.1f s ; %u textures sans mémoire ; brouillon demandé par les shaders %u octets", Ms(armGetSystemTick() - a) / 1000, nb_textures_ko, plus_grand_brouillon);
-        u32 n = 0;
-        for (auto& r : restaure) n += r.taille;
-        z_copie = Allouer(1, n + 256, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-        z_table = Allouer(6, sizeof table, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-        z_gds = Allouer(6, 0x10000, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-        z_cmd = Allouer(5, 24 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-        z_anneau = Allouer(5, 24 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-        z_reperes = Allouer(7, 1024 * sizeof(Repere), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
-        z_lecture = Allouer(7, 24 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-        ok = z_copie.bloc && z_table.bloc && z_gds.bloc && z_cmd.bloc && z_anneau.bloc && z_reperes.bloc && z_lecture.bloc;
-    }
-    if (ok) {
-        memcpy(z_table.cpu, table, sizeof table);
-        memset(z_gds.cpu, 0, 0x10000);
-        u32 at = 0;
-        for (auto& r : restaure) memcpy(z_copie.cpu + at, z_jeu.cpu + r.offset, r.taille), at += r.taille;
-        dkMemBlockFlushCpuCache(z_jeu.bloc, 0, z_jeu.taille);
-        Descripteurs();
-        Rejouer();
-    }
+        memset(z_gds.cpu, 0, 0x30000);
+        a_faire = 2 * NV;
+        bool suite = Scene(0, DOSSIER "universite.tlr", DOSSIER "universite-shaders.tlr");
+        fait = NV;
+        if (suite) suite = Scene(1, DOSSIER "image.tlr", DOSSIER "boston-shaders.tlr");
+        nx_clock_set_mhz(1, 768);
+        Bilan(suite);
+    } else Dire("deko3d ne démarre pas"), svcSleepThread(3000000000ull);
     Dire("sortie");
-    if (!ok) svcSleepThread(3000000000ull);
     if (file_gpu) dkQueueWaitIdle(file_gpu);
     if (chaine) dkSwapchainDestroy(chaine);
     if (g_gow3_log_file) fclose(g_gow3_log_file);

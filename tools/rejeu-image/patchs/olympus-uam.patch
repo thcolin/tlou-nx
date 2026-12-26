@@ -11,11 +11,41 @@ index cfcd9fa..67ce4c8 100644
        default:
           assert(!"invalid store");
           emitNOP();
+diff --git a/third_party/uam/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/third_party/uam/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
+index 080be7a..8102b1e 100644
+--- a/third_party/uam/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
++++ b/third_party/uam/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
+@@ -2730,6 +2730,15 @@ Converter::handleLOAD(Value *dst0[4])
+       ind = fetchSrc(tgsi.getSrc(0).getIndirect(0), 0, 0);
+ 
+    switch (tgsi.getSrc(0).getFile()) {
++   case TGSI_FILE_CONSTBUF:
++      for (c = 0; c < 4; ++c) {
++         if (dst0[c])
++            mkLoad(TYPE_U32, dst0[c],
++                   makeSym(TGSI_FILE_CONSTANT, r, -1, c,
++                           tgsi.getSrc(0).getSwizzle(c) * 4),
++                   fetchSrc(1, 0));
++      }
++      break;
+    case TGSI_FILE_BUFFER:
+    case TGSI_FILE_MEMORY:
+       for (c = 0; c < 4; ++c) {
 diff --git a/third_party/uam/mesa-imported/codegen/nv50_ir_peephole.cpp b/third_party/uam/mesa-imported/codegen/nv50_ir_peephole.cpp
-index cefb277..e7873a1 100644
+index cefb277..c99afce 100644
 --- a/third_party/uam/mesa-imported/codegen/nv50_ir_peephole.cpp
 +++ b/third_party/uam/mesa-imported/codegen/nv50_ir_peephole.cpp
-@@ -2739,7 +2739,9 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -20,6 +20,9 @@
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include <bitset>
++#include <map>
++#include <vector>
+ #include "codegen/nv50_ir.h"
+ #include "codegen/nv50_ir_target.h"
+ #include "codegen/nv50_ir_build_util.h"
+@@ -2739,7 +2742,9 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
         ((size == 0xc) && (MIN2(offLd, offRc) & 0xf)))
        return false;
     // for compute indirect loads are not guaranteed to be aligned
@@ -26,3 +56,235 @@ index cefb277..e7873a1 100644
        return false;
  
     assert(sizeRc + sizeLd <= 16 && offRc != offLd);
+@@ -3467,10 +3472,158 @@ FlatteningPass::tryPredicateConditional(BasicBlock *bb)
+ 
+ // =============================================================================
+ 
++// Register allocation turns a phi whose source and destination both live in the same spill slot into a load of
++// the slot and a store back to it. In each block, drop the loads and stores of a slot that change nothing.
++class SpillCleanup : public Pass
++{
++private:
++   struct Known { int32_t offset; int size, reg; };
++   std::vector<Known> known;
++
++   virtual bool visit(BasicBlock *);
++
++   static bool isLocal(const Instruction *i)
++   {
++      return (i->op == OP_LOAD || i->op == OP_STORE) &&
++             i->src(0).getFile() == FILE_MEMORY_LOCAL && !i->src(0).isIndirect(0) && !i->src(0).isIndirect(1);
++   }
++   void forgetRegs(const Value *v)
++   {
++      if (v->reg.file != FILE_GPR)
++         return;
++      const int a = v->rep()->reg.data.id, n = MAX2(1, v->rep()->reg.size / 4);
++      for (size_t k = known.size(); k--;)
++         if (known[k].reg < a + n && a < known[k].reg + known[k].size / 4)
++            known.erase(known.begin() + k);
++   }
++   void forgetSlot(int32_t offset, int size)
++   {
++      for (size_t k = known.size(); k--;)
++         if (known[k].offset < offset + size && offset < known[k].offset + known[k].size)
++            known.erase(known.begin() + k);
++   }
++};
++
++bool
++SpillCleanup::visit(BasicBlock *bb)
++{
++   known.clear();
++   for (Instruction *i = bb->getEntry(), *next; i; i = next) {
++      next = i->next;
++      const bool plain = !i->getPredicate();
++      if (isLocal(i)) {
++         const Value *v = i->op == OP_LOAD ? i->getDef(0) : i->getSrc(1);
++         const int32_t offset = i->getSrc(0)->reg.data.offset;
++         const int size = typeSizeof(i->dType), reg = v->rep()->reg.data.id;
++         const bool whole = v->reg.file == FILE_GPR && size >= 4 && v->rep()->reg.size == size;
++         bool same = false;
++         for (const Known &k : known)
++            same |= whole && k.offset == offset && k.size == size && k.reg == reg;
++         if (same && plain) {
++            delete_Instruction(prog, i);
++            continue;
++         }
++         if (i->op == OP_LOAD)
++            forgetRegs(v);
++         else
++            forgetSlot(offset, size);
++         if (whole && plain)
++            known.push_back({offset, size, reg});
++         continue;
++      }
++      if (i->op == OP_CALL || (i->op == OP_STORE && i->src(0).getFile() == FILE_MEMORY_LOCAL)) {
++         known.clear();
++         continue;
++      }
++      for (int d = 0; i->defExists(d); ++d)
++         forgetRegs(i->getDef(d));
++   }
++   return true;
++}
++
++// =============================================================================
++
+ // Fold Immediate into MAD; must be done after register allocation due to
+ // constraint SDST == SSRC2
+ // TODO:
+ // Does NVC0+ have other situations where this pass makes sense?
++// The loads left without a reader, by register liveness: coalesced moves still count as uses of the value.
++class SpillDeadLoads : public Pass
++{
++private:
++   typedef std::bitset<256> Regs;
++
++   virtual bool visit(Function *);
++
++   static void mark(Regs &live, const Value *v, bool on)
++   {
++      if (v->reg.file != FILE_GPR)
++         return;
++      const int a = v->rep()->reg.data.id, n = MAX2(1, (v->rep()->reg.size + 3) / 4);
++      for (int k = a; k >= 0 && k < a + n && k < 256; ++k)
++         live[k] = on;
++   }
++   void step(Regs &live, const Instruction *i) const
++   {
++      if (i->op == OP_CALL || (i->op == OP_EXIT && prog->getType() != Program::TYPE_COMPUTE)) {
++         live.set();
++         return;
++      }
++      if (!i->getPredicate())
++         for (int d = 0; i->defExists(d); ++d)
++            mark(live, i->getDef(d), false);
++      for (int s = 0; i->srcExists(s); ++s)
++         mark(live, i->getSrc(s), true);
++   }
++   static bool isLoad(const Instruction *i)
++   {
++      return i->op == OP_LOAD && !i->fixed && !i->getPredicate() && i->src(0).getFile() == FILE_MEMORY_LOCAL;
++   }
++};
++
++bool
++SpillDeadLoads::visit(Function *fn)
++{
++   std::vector<BasicBlock *> blocks;
++   std::map<BasicBlock *, Regs> in;
++   for (IteratorRef it = fn->cfg.iteratorCFG(); !it->end(); it->next())
++      blocks.push_back(BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get())));
++   const auto liveOut = [&](BasicBlock *bb) {
++      Regs live;
++      for (Graph::EdgeIterator e = bb->cfg.outgoing(); !e.end(); e.next())
++         live |= in[BasicBlock::get(e.getNode())];
++      return live;
++   };
++   for (bool changed = true; changed;) {
++      changed = false;
++      for (size_t b = blocks.size(); b--;) {
++         Regs live = liveOut(blocks[b]);
++         for (Instruction *i = blocks[b]->getExit(); i; i = i->prev)
++            step(live, i);
++         if (live != in[blocks[b]]) {
++            in[blocks[b]] = live;
++            changed = true;
++         }
++      }
++   }
++   for (BasicBlock *bb : blocks) {
++      Regs live = liveOut(bb);
++      for (Instruction *i = bb->getExit(), *prev; i; i = prev) {
++         prev = i->prev;
++         if (isLoad(i)) {
++            Regs used;
++            mark(used, i->getDef(0), true);
++            if (used.any() && (used & live).none()) {
++               delete_Instruction(prog, i);
++               continue;
++            }
++         }
++         step(live, i);
++      }
++   }
++   return true;
++}
++
+ class PostRaLoadPropagation : public Pass
+ {
+ private:
+@@ -4083,6 +4236,8 @@ Program::optimizeSSA(int level)
+ bool
+ Program::optimizePostRA(int level)
+ {
++   RUN_PASS(1, SpillCleanup, run);
++   RUN_PASS(1, SpillDeadLoads, run);
+    RUN_PASS(2, FlatteningPass, run);
+    RUN_PASS(2, PostRaLoadPropagation, run);
+    RUN_PASS(2, PostRADualIssue, run);
+diff --git a/third_party/uam/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/third_party/uam/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
+index f80a547..3a97d85 100644
+--- a/third_party/uam/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
++++ b/third_party/uam/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
+@@ -1147,6 +1147,34 @@ add_buffer_to_load_and_stores(glsl_to_tgsi_instruction *inst, st_src_reg *buf,
+    } while (inst->op == op && inst->resource.file == PROGRAM_UNDEFINED);
+ }
+ 
++/**
++ * Whether a UBO byte offset is a multiple of 16, leaving aside the constant
++ * added last, which the caller turns into a swizzle.
++ */
++static bool
++ubo_offset_is_vec4_aligned(ir_rvalue *offset, bool skip_constant)
++{
++   if (ir_constant *c = offset->as_constant())
++      return c->value.u[0] % 16 == 0;
++   ir_expression *e = offset->as_expression();
++   if (!e)
++      return false;
++   ir_constant *c = e->operands[1] ? e->operands[1]->as_constant() : NULL;
++   ir_constant *c0 = e->operands[0]->as_constant();
++   switch (e->operation) {
++   case ir_binop_add:
++      return ubo_offset_is_vec4_aligned(e->operands[0], false) &&
++             ((skip_constant && c) ||
++              ubo_offset_is_vec4_aligned(e->operands[1], false));
++   case ir_binop_mul:
++      return (c && c->value.u[0] % 16 == 0) || (c0 && c0->value.u[0] % 16 == 0);
++   case ir_binop_lshift:
++      return c && c->value.u[0] >= 4;
++   default:
++      return false;
++   }
++}
++
+ /**
+  * If the given GLSL type is an array or matrix or a structure containing
+  * an array/matrix member, return true.  Else return false.
+@@ -2115,6 +2143,24 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
+       } else {
+          ir_constant *const_uniform_block = ir->operands[0]->as_constant();
+          ir_constant *const_offset_ir = ir->operands[1]->as_constant();
++
++         /* v[i][k] with a computed k: the vec4 index below would drop the component. */
++         if (const_uniform_block && ir->type->is_scalar() &&
++             !glsl_base_type_is_64bit(ir->type->base_type) &&
++             !ubo_offset_is_vec4_aligned(ir->operands[1], true)) {
++            st_src_reg buf(PROGRAM_CONSTANT,
++                           const_uniform_block->value.u[0] + 1,
++                           ir->type->base_type);
++            buf.has_index2 = true;
++            glsl_to_tgsi_instruction *load =
++               emit_asm(ir, TGSI_OPCODE_LOAD, result_dst, op[1]);
++            if (ir->type->is_boolean())
++               emit_asm(ir, TGSI_OPCODE_USNE, result_dst,
++                        st_src_reg(result_dst), st_src_reg_for_int(0));
++            add_buffer_to_load_and_stores(load, &buf, &this->instructions,
++                                          NULL);
++            break;
++         }
+          unsigned const_offset = const_offset_ir ?
+             const_offset_ir->value.u[0] : 0;
+          unsigned const_block = const_uniform_block ?

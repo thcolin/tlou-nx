@@ -8,7 +8,7 @@
 #define TLR_DECALAGE 18                // blocs de 256 Kio
 #define TLR_NBLOCS 32768u
 
-enum { B_ENTETE = 1, B_TABLE, B_MEMOIRE, B_PM4, B_ETAGE, B_TEXTURE, B_CIBLE, B_PASSES, B_VUES, B_SAMPLERS, B_RESTAURE, B_REGISTRES };
+enum { B_ENTETE = 1, B_TABLE, B_MEMOIRE, B_PM4, B_ETAGE, B_TEXTURE, B_CIBLE, B_PASSES, B_VUES, B_SAMPLERS, B_RESTAURE, B_REGISTRES, B_JEU, B_ATTENDU, B_PLATS };
 typedef struct { uint32_t type, id; uint64_t brut, fichier; } Bloc;
 
 typedef struct {
@@ -28,6 +28,11 @@ typedef struct {
     uint32_t partage;                  // octets de mémoire partagée d'un compute shader
     uint32_t dksh, code;               // adresse du programme >> 8 dans `code`
 } EtageInfo;
+// Étage optimisé (bloc B_JEU + jeu) : EtageInfo avec plans |= 2, EtageSuite, puis la suite habituelle, où Emplacement[ntampons]
+// et ChampInfo[nchamps] viennent après les attributs.
+typedef struct { uint32_t plat_mots, nchamps, drapeaux, vide; } EtageSuite;   // drapeaux : 1 lit le bloc des décalages
+typedef struct { uint8_t sorte, fente; uint16_t debut, mots, vide; } Emplacement;
+typedef struct { uint8_t lieu, fente, composantes, entier; uint16_t decalage, vide; } ChampInfo;
 typedef struct { uint8_t sorte, n, masque, post; uint16_t ou[8]; uint32_t imm[8]; } Lecture;   // gcn_sharp_fetch
 typedef struct { Lecture v; uint32_t type, masque_dw1, decalage_dw2; uint8_t ecrit, unite, r0, r1; } Tampon;
 typedef struct { Lecture v; } Image_;
@@ -45,6 +50,8 @@ typedef struct {
 } Vue;
 typedef struct { uint32_t s[4]; uint32_t compare; uint8_t min, mag, mip, bord, u, v, w, fonction; float lod_min, lod_max, biais, aniso; } SamplerInfo;
 
+enum { PLACE_SSBO = 0, PLACE_PLAT, PLACE_UBO, PLACE_FLUX }; // où un étage optimisé lit un tampon
+
 enum { P_DESSIN = 0, P_CALCUL, P_COPIE, P_RIEN };
 enum { F_BARRIERE = 1, F_EFFACE_PROF = 2, F_EFFACE_STENCIL = 4, F_EFFACE_COUL = 8 };
 typedef struct {
@@ -56,3 +63,7 @@ typedef struct {
     uint32_t mots_verif;               // empreinte des données aplaties attendues
 } Passe;
 typedef struct { uint32_t offset, taille; } Plage;
+typedef struct { uint64_t adresse; uint32_t taille, passe, tampon, vide; } Attendu;   // B_ATTENDU : ce qu'un calcul a écrit sur le Mac, puis ses octets
+// B_PLATS : données aplaties des passes dont les tables sortent d'un calcul de la même image, que le processeur lirait trop tôt.
+// Suite de PlatPret puis `mots` mots.
+typedef struct { uint32_t passe, etage, mots, differe; } PlatPret;   // etage : 0 vertex ou calcul, 1 pixel

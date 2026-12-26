@@ -1,6 +1,8 @@
 // Capture du Mac -> image à rejouer sur la Switch.
 // Usage : convertir glsl <frame_dir> <dossier glsl>            écrit un GLSL par étage, à compiler avec UAM
 //         convertir paquet <frame_dir> <dossier glsl> <sortie.tlr> <nom de scène>
+//         convertir shaders <frame_dir> <dossier glsl> <sortie.tlr> <jeu>:<dossier>[:<échelle>[:<dossier de base>]]...
+// Un jeu de shaders s'ajoute à un paquet déjà sur la carte ; avec un dossier de base, seuls les étages différents sont écrits.
 #include <deko3d.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -62,7 +64,9 @@ static void Utile(uint64_t a, uint64_t n) {
     n = std::min(n, kBase + kSpan - a);
     for (uint64_t p = (a - kBase) / kPage16; p <= (a - kBase + n - 1) / kPage16; p++) utile[p] = 1;
 }
-static void Observe(void*, uint64_t a, uint64_t n) { Utile(a, n); }
+static uint32_t passe_lue;
+static std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> tables_lues;
+static void Observe(void*, uint64_t a, uint64_t n) { Utile(a, n); tables_lues.push_back({passe_lue, a, n}); }
 
 static uint32_t FormatDk(uint32_t mtl) {
     switch (mtl) {
@@ -228,17 +232,14 @@ static float Demi(uint32_t h) {
 
 template <class T> static void Mettre(std::vector<uint8_t>& o, const T* p, size_t n) { o.insert(o.end(), (const uint8_t*)p, (const uint8_t*)(p + n)); }
 
-static int EcrirePaquet(const char* sortie, const char* scene, const std::string& dossier, std::vector<Passe>& passes,
-                        std::vector<std::vector<uint32_t>>& regs_de, std::vector<Plage64>& ecrits) {
-    // Étages
-    std::vector<std::vector<uint8_t>> be;
-    size_t code = 0, sans = 0;
+static float echelle = 1;
+static void Etages(const std::string& dossier, std::vector<std::vector<uint8_t>>& be, size_t& code, size_t& sans) {
     for (Etage* e : etages) {
         char nom[64];
         snprintf(nom, sizeof nom, "/%04d.%s.dksh", e->num, e->info.sw_stage == GCN_SW_VERTEX ? "vert" : e->info.sw_stage == GCN_SW_FRAGMENT ? "frag" : "comp");
         std::vector<uint8_t> dksh, o;
-        if (!ps4gnm_capture::ReadFile(dossier + nom, &dksh)) sans++, printf("  étage %d sans DKSH\n", e->num);
-        VersGlsl(*e);
+        if (!ps4gnm_capture::ReadFile(dossier + nom, &dksh)) sans++;
+        VersGlsl(*e, echelle);
         const auto prog = srt_serrer(e->sh->info.srt_info.program);
         EtageInfo i{};
         i.stade = e->info.sw_stage == GCN_SW_VERTEX ? 0 : e->info.sw_stage == GCN_SW_FRAGMENT ? 1 : 2;
@@ -247,12 +248,14 @@ static int EcrirePaquet(const char* sortie, const char* scene, const std::string
         i.plat = std::max(16u, e->info.flatbuf_size_dw);
         i.ntampons = e->buf.size(); i.nimages = e->img.size(); i.nsamplers = e->smp.size(); i.nattributs = e->att.size();
         i.nunites = e->unites.size(); i.nstockage = e->stockage.size();
-        i.plans = e->plans; i.memoire_jeu = e->info.uses_guest_memory;
+        i.plans = e->plans | 2; i.memoire_jeu = e->info.uses_guest_memory;
         i.decales = e->decales;
         i.partage = e->info.shared_memory_size;
         i.dksh = dksh.size();
         i.code = (uint32_t)(e->info.code_addr >> 8);
         Mettre(o, &i, 1);
+        const EtageSuite suite{e->plat_mots, (uint32_t)e->champs.size(), e->bases, 0};
+        Mettre(o, &suite, 1);
         Mettre(o, prog.data(), prog.size());
         for (auto& b : e->buf) {
             Tampon t{};
@@ -275,6 +278,10 @@ static int EcrirePaquet(const char* sortie, const char* scene, const std::string
             t.lieu = b.location; t.sgpr = b.sgpr_base; t.mot = b.dword_offset; t.nb = b.num_elements; t.decalage = b.inst_offset; t.diviseur = b.divisor;
             Mettre(o, &t, 1);
         }
+        static_assert(sizeof(Place) == sizeof(Emplacement) && sizeof(Champ) == sizeof(ChampInfo));
+        e->places.resize(e->buf.size());
+        Mettre(o, e->places.data(), e->places.size());
+        Mettre(o, e->champs.data(), e->champs.size());
         std::vector<int16_t> u;
         for (size_t j = 0; j < e->unites.size(); j++) { const int16_t q[4] = {e->unites[j].image, e->unites[j].sampler, e->types[j], e->entiers[j]}; u.insert(u.end(), q, q + 4); }
         u.insert(u.end(), e->stockage.begin(), e->stockage.end());
@@ -284,6 +291,13 @@ static int EcrirePaquet(const char* sortie, const char* scene, const std::string
         code += dksh.size();
         be.push_back(o);
     }
+}
+
+static int EcrirePaquet(const char* sortie, const char* scene, const std::string& dossier, std::vector<Passe>& passes,
+                        std::vector<std::vector<uint32_t>>& regs_de, std::vector<Plage64>& ecrits) {
+    size_t code = 0, sans = 0;
+    std::vector<std::vector<uint8_t>> be;
+    Etages(dossier, be, code, sans);
     // Passes sans programme : le jeu les a calculées, leur résultat capturé remplace le calcul
     std::set<uint32_t> prises;
     for (size_t i = 0; i < passes.size(); i++) {
@@ -421,7 +435,7 @@ static int EcrirePaquet(const char* sortie, const char* scene, const std::string
 
 int main(int c, char** a) {
     if (c < 4 || !k.Open(a[2])) return fprintf(stderr, "usage : convertir glsl|paquet <frame_dir> <glsl> [sortie scène]\n"), 1;
-    const bool paquet = !strcmp(a[1], "paquet");
+    const bool paquet = strcmp(a[1], "glsl") != 0;
     const std::string dossier = a[3];
     mkdir(dossier.c_str(), 0755);
     ProfilMaxwell(&prof);
@@ -445,9 +459,17 @@ int main(int c, char** a) {
             cibles.push_back(std::move(x));
         }
 
+    FILE* journal_passes = paquet ? nullptr : fopen((dossier + "/surfaces.txt").c_str(), "w");
     std::vector<Passe> passes(k.frame.passes.size());
     std::vector<std::vector<uint32_t>> regs_de(k.frame.passes.size());
     std::vector<Plage64> ecrits;        // tampons écrits par le GPU, à restaurer
+    std::vector<std::tuple<Etage*, uint32_t, Plage64>> lus;
+    struct Plat { Etage* e; std::vector<uint32_t> ud, plat; };
+    std::map<std::pair<uint32_t, int>, Plat> plats;
+    std::set<uint32_t> par_gpu;
+    std::map<Etage*, std::set<int>> cibles_de;
+    std::map<Etage*, std::vector<std::set<int>>> images_de;
+    std::map<uint64_t, std::pair<Attendu, std::vector<uint8_t>>> attendus;
     std::vector<Plage64> sales;         // écrits depuis la dernière barrière
     std::set<int> cibles_sales, textures_ecrites;
     std::string groupe_avant;
@@ -456,6 +478,7 @@ int main(int c, char** a) {
     std::map<uint32_t, uint64_t> ops;
     for (auto& p : k.frame.passes) {
         k.Advance(p.index);
+        passe_lue = p.index;
         Passe& o = passes[p.index];
         o.vs = o.ps = o.source = o.dest = -1;
         o.type = P_RIEN;
@@ -515,6 +538,8 @@ int main(int c, char** a) {
             Etage* e = Trouver(hw, regs, &code, ud);
             if (!e) { o.type = P_RIEN; continue; }
             (e2 ? o.ps : o.vs) = (int16_t)e->num;
+            if (e2) for (int x : cecrit) cibles_de[e].insert(x);
+            images_de[e].resize(e->img.size());
             std::vector<uint32_t> plat(std::max(16u, e->info.flatbuf_size_dw)), plat2(plat.size());
             gcn_shader_build_flatbuf_tracked(e->sh, ud, Capture::Read, &k, plat.data(), plat.size(), Observe, nullptr);
             const auto& prog = e->sh->info.srt_info.program;
@@ -523,6 +548,7 @@ int main(int c, char** a) {
             const auto serre = srt_serrer(prog);
             srt_executer(serre.data(), (uint32_t)serre.size(), ud, plat2.data(), LireSrt);
             flats++;
+            plats[{p.index, e2}] = {e, std::vector<uint32_t>(ud, ud + 16), plat2};
             if (memcmp(plat.data(), plat2.data(), plat.size() * 4)) faux++;
             o.mots_verif = o.mots_verif * 31 + (uint32_t)Empreinte(plat.data(), plat.size() * 4);
             for (uint32_t i = 0; i < e->buf.size(); i++) {
@@ -543,11 +569,24 @@ int main(int c, char** a) {
                 if (!bd.base_address || !bd.size_bytes) continue;
                 if (bd.swizzle_enable) Avis("tampon entrelacé");
                 if (bd.base_address & 15) e->decales |= 1u << i;
+                if (bd.base_address & 255) e->decales256 |= 1u << std::min(i, 31u);
+                if (e->taille_max.size() < e->buf.size()) e->taille_max.resize(e->buf.size()), e->pas.resize(e->buf.size());
+                e->taille_max[i] = std::max(e->taille_max[i], bd.size_bytes);
+                e->pas[i] = e->pas[i] && e->pas[i] != (int)bd.stride ? -1 : (int)bd.stride;
                 if (bd.base_address & 3) Avis("tampon non aligné sur 4");
                 const uint64_t n = std::min<uint64_t>(bd.size_bytes, 64 << 20);
                 Utile(bd.base_address, n);
                 (b.is_written ? ecrit : lit).push_back({bd.base_address, n});
                 if (b.is_written) ecrits.push_back({bd.base_address, n});
+                else lus.push_back({e, i, {bd.base_address, n}});
+                if (b.is_written && !dessin && e->buf.size() >= 30) { // tissu : son résultat sur le Mac, pour juger celui de la console
+                    std::vector<uint8_t> d(k.mem + (bd.base_address - kBase), k.mem + (bd.base_address - kBase) + n);
+                    for (auto& r : k.recs) if (r.kind == 2 && r.pass == p.index) {
+                        const uint64_t x = std::max(r.addr, bd.base_address), y = std::min(r.addr + r.size, bd.base_address + n);
+                        if (x < y) memcpy(&d[x - bd.base_address], &k.flux[r.at + (x - r.addr)], y - x);
+                    }
+                    attendus[bd.base_address] = {Attendu{bd.base_address, (uint32_t)n, p.index, i, 0}, d};
+                }
             }
             for (uint32_t i = 0; i < e->att.size(); i++) {
                 uint32_t v[4];
@@ -564,6 +603,7 @@ int main(int c, char** a) {
                 if (!gcn_shader_fetch_image_sharp(e->sh, i, plat.data(), t)) return;
                 lecture((const Lecture*)&ib.sharp, plat.data(), brut);
                 const int n = VueDe(brut, t, type, stockage, entier, ib.is_r128);
+                if (n >= 0) images_de[e][i].insert(vues[n].cible ? (int)vues[n].index : -1);
                 if (n < 0 || !vues[n].cible) return;
                 (stockage ? cecrit : clit).insert((int)vues[n].index);
             };
@@ -612,6 +652,39 @@ int main(int c, char** a) {
         groupe_avant = cle;
         o.groupe = groupe;
         passes_dedans++;
+        if (journal_passes) {
+            fprintf(journal_passes, "%u %d %d g%u %s%s lit", p.index, o.vs, o.ps, groupe, dessin ? "dessin" : o.type == P_COPIE ? "copie" : "calcul", o.drapeaux & F_BARRIERE ? " B" : "");
+            for (int x : clit) fprintf(journal_passes, " c%02d", x);
+            fprintf(journal_passes, " ecrit");
+            for (int x : cecrit) fprintf(journal_passes, " c%02d", x);
+            fprintf(journal_passes, " n%u dim %u %u %u\n", p.count, p.dim[0], p.dim[1], p.dim[2]);
+        }
+    }
+    {   // ce que chaque étage a vu, pour l'écriture de ses shaders
+        std::sort(ecrits.begin(), ecrits.end());
+        std::vector<Plage64> unis;
+        for (auto& [a, n] : ecrits) if (!unis.empty() && a <= unis.back().first + unis.back().second) unis.back().second = std::max(unis.back().second, a + n - unis.back().first); else unis.push_back({a, n});
+        for (auto& [e, i, q] : lus) {
+            auto it = std::upper_bound(unis.begin(), unis.end(), Plage64{q.first + q.second - 1, ~0ull});
+            e->par_gpu.resize(e->buf.size());
+            if (it != unis.begin() && std::prev(it)->first + std::prev(it)->second > q.first) e->par_gpu[i] = 1;
+        }
+        for (auto& [q, a, n] : tables_lues) {
+            auto it = std::upper_bound(unis.begin(), unis.end(), Plage64{a + n - 1, ~0ull});
+            if (it != unis.begin() && std::prev(it)->first + std::prev(it)->second > a && par_gpu.insert(q).second && par_gpu.size() < 6) printf("  table lue dans un tampon écrit par le GPU : passe %u, 0x%llx + %llu\n", q, (unsigned long long)a, (unsigned long long)n);
+        }
+        printf("  %zu passes ont leurs tables dans un tampon écrit par le GPU\n", par_gpu.size());
+        const auto reductible = [&](int c) { return c >= 0 && cibles[c].i.largeur == 1280 && cibles[c].i.hauteur == 720 && !cibles[c].i.stockage && cibles[c].mtl != 90 && cibles[c].mtl != 92; };
+        for (size_t c = 0; c < cibles.size(); c++) if (reductible(c)) printf("  surface réductible %zu\n", c);
+        for (auto& [e, l] : cibles_de) for (int c : l) (reductible(c) ? e->cible_reduite : e->cible_pleine) = true;
+        for (auto& [e, l] : images_de) {
+            e->img_plein.resize(e->img.size()), e->img_reduit.resize(e->img.size());
+            for (size_t i = 0; i < l.size(); i++) for (int c : l[i]) (reductible(c) ? e->img_reduit : e->img_plein)[i] = 1;
+        }
+    }
+    if (journal_passes) {
+        for (size_t i = 0; i < cibles.size(); i++) fprintf(journal_passes, "# c%02zu 0x%llx %ux%ux%u dk%u mtl%u stockage%u\n", i, (unsigned long long)cibles[i].i.adresse, cibles[i].i.largeur, cibles[i].i.hauteur, cibles[i].i.couches, cibles[i].i.format, cibles[i].mtl, cibles[i].i.stockage);
+        fclose(journal_passes);
     }
     printf("%zu passes, %zu étages, %u groupes, %u barrières, %zu textures, %zu surfaces, %zu vues, %zu samplers\n", passes_dedans, etages.size(), groupe, nbar, textures.size(), cibles.size(), vues.size(), samplers.size());
     printf("données aplaties : %zu, différentes de gcn-recompiler : %zu\nopérations SRT :", flats, faux);
@@ -620,13 +693,39 @@ int main(int c, char** a) {
     for (auto& [s, n] : avis) printf("  %d x %s\n", n, s.c_str());
 
     if (!paquet) {
+        // tissu.txt : de quoi refaire le calcul sur le Mac, voir tissu.py
+        if (FILE* f = fopen((dossier + "/tissu.txt").c_str(), "w")) {
+            Capture k2;
+            if (!k2.Open(a[2])) return 1;
+            for (auto& [c, q] : plats) {
+                Etage* e = q.e;
+                if (e->buf.size() < 30 || e->info.sw_stage != GCN_SW_COMPUTE) continue;
+                k2.Advance(c.first);
+                VersGlsl(*e);
+                std::vector<uint32_t> pl(q.plat);
+                pl.resize(e->plat_mots);
+                fprintf(f, "%u %d %zu", c.first, e->num, e->buf.size());
+                std::string l;
+                for (uint32_t i = 0; i < e->buf.size(); i++) {
+                    uint32_t v[4]; gcn_buffer_desc bd{};
+                    if (e->buf[i].type == GCN_BUFFER_GUEST && gcn_shader_fetch_buffer_sharp(e->sh, i, q.plat.data(), e->info.code_addr, v)) gcn_decode_buffer(v, &bd);
+                    const Place& w = e->places[i];
+                    if (w.sorte == PLACE_PLAT && bd.base_address) memcpy(&pl[w.debut], k2.mem + (bd.base_address - kBase), std::min<uint64_t>(w.mots * 4, bd.size_bytes));
+                    l += " " + std::to_string(bd.base_address) + " " + std::to_string(bd.size_bytes) + " " + std::to_string(e->buf[i].buffer_slot) + " " + std::to_string(w.sorte) + " " + std::to_string(w.fente) + " " + std::to_string(e->buf[i].is_written);
+                }
+                fprintf(f, "%s %zu", l.c_str(), pl.size());
+                for (uint32_t x : pl) fprintf(f, " %u", x);
+                fprintf(f, "\n");
+            }
+            fclose(f);
+        }
         // passes.txt : quelle passe utilise quel étage
         if (FILE* f = fopen((dossier + "/passes.txt").c_str(), "w")) {
             for (size_t i = 0; i < passes.size(); i++) if (passes[i].type != P_RIEN) fprintf(f, "%zu %d %d groupe %u\n", i, passes[i].vs, passes[i].ps, passes[i].groupe);
             fclose(f);
         }
         for (Etage* e : etages) {
-            VersGlsl(*e);
+            VersGlsl(*e, c > 4 ? atof(a[4]) : 1);
             if (!e->erreur.empty()) printf("étage %d : %s\n", e->num, e->erreur.c_str());
             char nom[64];
             snprintf(nom, sizeof nom, "/%04d.%s", e->num, e->info.sw_stage == GCN_SW_VERTEX ? "vert" : e->info.sw_stage == GCN_SW_FRAGMENT ? "frag" : "comp");
@@ -635,6 +734,57 @@ int main(int c, char** a) {
             ps4gnm_capture::WriteFile(dossier + nom, e->glsl.data(), e->glsl.size());
         }
         return 0;
+    }
+    if (!strcmp(a[1], "shaders")) {
+        FILE* f = fopen(a[4], "wb");
+        if (!f) return perror(a[4]), 1;
+        for (int j = 5; j < c; j++) {
+            char d[256] = "", base[256] = "";
+            uint32_t jeu = 0;
+            echelle = 1;
+            sscanf(a[j], "%u:%255[^:]:%f:%255s", &jeu, d, &echelle, base);
+            std::vector<std::vector<uint8_t>> be;
+            size_t code = 0, sans = 0, ecrits_ = 0;
+            Etages(d, be, code, sans);
+            for (size_t i = 0; i < be.size(); i++) {
+                const Etage* e = etages[i];
+                char nom[64];
+                snprintf(nom, sizeof nom, "/%04d.%s", e->num, e->info.sw_stage == GCN_SW_VERTEX ? "vert" : e->info.sw_stage == GCN_SW_FRAGMENT ? "frag" : "comp");
+                std::vector<uint8_t> x, y;
+                if (*base && ps4gnm_capture::ReadFile(std::string(d) + nom, &x) && ps4gnm_capture::ReadFile(std::string(base) + nom, &y) && x == y) continue;
+                Vider(f, B_JEU, jeu << 16 | i, be[i].data(), be[i].size(), true);
+                ecrits_++;
+            }
+            printf("jeu %u, %s : %zu étages écrits, code %zu Kio, %zu étages sans code\n", jeu, d, ecrits_, code >> 10, sans);
+        }
+        size_t n = 0;
+        for (auto& [x, q] : attendus) {
+            std::vector<uint8_t> o;
+            Mettre(o, &q.first, 1);
+            Mettre(o, q.second.data(), q.second.size());
+            Vider(f, B_ATTENDU, n++, o.data(), o.size(), true);
+        }
+        // les mêmes tables, lues avant tout calcul de l'image : ce que donnerait un processeur en avance sur le GPU
+        std::vector<uint8_t> vu(kSpan / kPage16), pp;
+        for (auto& r : k.recs) if (const uint64_t q = (r.addr - kBase) / kPage16; r.kind == 1 && !vu[q]) memcpy(k.mem + (r.addr - kBase), &k.flux[r.at], r.size), vu[q] = 1;
+        size_t differents = 0;
+        for (auto& [c, q] : plats) {
+            if (!par_gpu.count(c.first)) continue;
+            std::vector<uint32_t> tot(q.plat.size());
+            memcpy(tot.data(), q.ud.data(), 64);
+            const auto serre = srt_serrer(q.e->sh->info.srt_info.program);
+            srt_executer(serre.data(), (uint32_t)serre.size(), q.ud.data(), tot.data(), LireSrt);
+            uint32_t d = 0;
+            for (size_t i = 0; i < tot.size(); i++) if (tot[i] != q.plat[i] && ++d && differents < 40) printf("  passe %u étage %d mot %zu : %08x trop tôt, %08x juste (%g, %g)\n", c.first, q.e->num, i, tot[i], q.plat[i], *(float*)&tot[i], *(float*)&q.plat[i]);
+            differents += d > 0;
+            const PlatPret h{c.first, (uint32_t)c.second, (uint32_t)q.plat.size(), d};
+            Mettre(pp, &h, 1);
+            Mettre(pp, q.plat.data(), q.plat.size());
+        }
+        printf("%zu étages de passes lisent des tables fausses quand le processeur est en avance\n", differents);
+        Vider(f, B_PLATS, 0, pp.data(), pp.size(), true);
+        printf("%zu résultats du tissu sur le Mac ; fichier %ld Kio\n", n, ftell(f) >> 10);
+        return fclose(f);
     }
     return EcrirePaquet(a[4], a[5], dossier, passes, regs_de, ecrits);
 }

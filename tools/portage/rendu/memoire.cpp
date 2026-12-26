@@ -9,7 +9,7 @@ u32* pages[NBLOCS];
 u32 seq_ecriture = 1, seq_fini, seq_barriere;
 DkGpuAddr gpu_jeu;
 static u32* propres[NBLOCS];                                 // par page : numéro du dernier vidage
-u32 vidage = 1;
+u32 vidage = 1, epoque = 1;
 
 bool OuvrirMemoire() {
     const Result r = nvAddressSpaceAlloc(EspaceGpu(dev), true, JEU_TAILLE, &gpu_jeu);
@@ -70,8 +70,9 @@ bool Contigu(u64 a, u64 n) {
     for (u64 i = b + 1; i <= f; i++) if (Cpu(JEU + (i << BLOC)) != c + ((i - b) << BLOC)) return false;
     return true;
 }
-void Placer(u64 a, u64 n, u8* cpu) { for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].cpu = cpu + (i << BLOC); if (emulateur) for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].vers = (u32)((cpu - reserve) >> BLOC) + i + 1, placements[NumBloc(a) + i].gpu = true; }
+void Placer(u64 a, u64 n, u8* cpu) { epoque++; for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].cpu = cpu + (i << BLOC); if (emulateur) for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].vers = (u32)((cpu - reserve) >> BLOC) + i + 1, placements[NumBloc(a) + i].gpu = true; }
 void Retirer(u64 a, u64 n) {
+    epoque++;
     for (u64 b = NumBloc(a), f = NumBloc(a + n - 1); b <= f && f < NBLOCS; b++) {
         Placement& p = placements[b];
         if (p.gpu && !emulateur) nvAddressSpaceUnmap(EspaceGpu(dev), AdresseBloc(b)), nvMapClose(&p.carte);
@@ -82,6 +83,7 @@ void Retirer(u64 a, u64 n) {
 void MarquerGpu(u64 a, u64 n, u32 seq) {
     if (!n) return;
     if (NumBloc(a) >= NBLOCS || NumBloc(a + n - 1) >= NBLOCS) return;
+    epoque++;
     a = (a & 0xFFFFFFFFFFull) - JEU;
     for (u64 p = a >> 12; p <= (a + n - 1) >> 12; p++) {
         u32*& t = pages[p >> 9];
@@ -105,6 +107,7 @@ void Propre(u64 a, u64 n) {
     if (!n || reglages[R_CACHE_CPU].valeur != 1) return;
     if (NumBloc(a) >= NBLOCS || NumBloc(a + n - 1) >= NBLOCS) return;
     a = (a & 0xFFFFFFFFFFull) - JEU;
+    Poste poste(P_CACHE);
     u64 debut = 0, fin = 0;                                  // pages 4 Kio à vider, d'un seul tenant
     const u64 t0 = armGetSystemTick();
     const auto vider = [&] { if (fin > debut) { armDCacheFlush(Cpu(JEU + (debut << 12)), (fin - debut) << 12); mes.octets_vides_kio += (fin - debut) * 4; } debut = fin = 0; };

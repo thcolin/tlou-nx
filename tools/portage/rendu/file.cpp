@@ -23,7 +23,10 @@ void Condamner(DkQueue q);
 TravailVu travail_vu;
 u32 dernier_lot;
 const char *rendu_pack, *rendu_repli;
-Reglage reglages[R_NOMBRE] = {{"echelle", 750}, {"tissu", 1}, {"ombres", 0}, {"ao", 0}, {"effets", 0}, {"lisser", 1}, {"agrandir", 2}, {"compression", 1}, {"textures_mio", 220}, {"cache_cpu", 1}};
+Reglage reglages[R_NOMBRE] = {{"echelle", 750}, {"tissu", 1}, {"ombres", 0}, {"ao", 0}, {"effets", 0}, {"lisser", 1}, {"agrandir", 2}, {"compression", 1}, {"textures_mio", 220}, {"cache_cpu", 1}, {"barrieres", 0}, {"directs", 0}, {"egalite", 0}, {"zcull", 1}};
+u64 poste_t[P_NOMBRE], poste_h;
+int poste_ici = P_ATTENTE;
+u32 contexte = 1;
 static Reglage demandes[R_NOMBRE];
 static std::mutex m_journal;
 void Dire(const char* f, ...) {
@@ -126,7 +129,8 @@ static std::mutex m_fin;
 static std::condition_variable c_fin, c_parti;
 static std::vector<DkCmdBuf> cmds_libres;
 static u64 tete = 0, libre = 0;                    // anneau, en octets depuis toujours
-static u32 numero, presents;
+static u32 presents;
+u32 numero_envoi;
 struct Copie { DkGpuAddr de, vers; u32 n; };
 struct Trou { size_t place; u32 seq; std::vector<Travail_*> lots; std::vector<Copie> copies; };
 static std::vector<Trou> trous;
@@ -143,6 +147,11 @@ static std::vector<std::pair<u64, u64>> ecrites;    // annoncé par les fils du 
 static void PrendreEcrites() {
     static std::vector<std::pair<u64, u64>> l;
     { std::lock_guard v(m_ecrites); l.swap(ecrites); }
+    if (l.empty()) return;
+    std::sort(l.begin(), l.end());                                 // les plages voisines se rejoignent : chacune parcourt toutes les textures
+    size_t k = 0;
+    for (size_t i = 1; i < l.size(); i++) if (l[i].first <= l[k].first + l[k].second) l[k].second = std::max(l[k].second, l[i].first + l[i].second - l[k].first); else l[++k] = l[i];
+    l.resize(k + 1);
     for (auto& [a, n] : l) {
         const u64 d = (a + 0xFFF) & ~0xFFFull, f = (a + n) & ~0xFFFull; // une page partagée avec un calcul garde sa marque
         if (f > d) MarquerGpu(d, f - d, 0);
@@ -168,12 +177,12 @@ static DkCmdBuf NouveauCmd() {
 }
 static void Recolter(bool attendre) {               // m_fin libre
     std::unique_lock l(m_fin);
-    if (attendre && !partis.empty()) { const u64 t = armGetSystemTick(); c_fin.wait(l, [] { return partis.front()->fini; }); attente_ms += Ms(armGetSystemTick() - t); }
+    if (attendre && !partis.empty()) { const u64 t = armGetSystemTick(); Poste poste(P_ATTENTE); c_fin.wait(l, [] { return partis.front()->fini; }); attente_ms += Ms(armGetSystemTick() - t); }
     while (!partis.empty() && partis.front()->fini) {
         auto e = std::move(partis.front());
         partis.pop_front();
         l.unlock();
-        seq_fini = e->seq, libre = e->anneau;
+        seq_fini = e->seq, libre = e->anneau, epoque++;
         if (e->image) presents--;
         for (auto& f : e->differes) f();
         for (auto& t : e->etiquettes) if (auto v = virtuelles.find(t.a); v != virtuelles.end() && v->second.envoi == e->numero) virtuelles.erase(v);
@@ -208,7 +217,7 @@ static void DebutEnvoi() {
 }
 static void Commencer() {
     ici = std::make_unique<Envoi>();
-    ici->numero = ++numero, ici->c = NouveauCmd(), ici->trous = NouveauCmd();
+    ici->numero = ++numero_envoi, ici->c = NouveauCmd(), ici->trous = NouveauCmd();
     cmd = ici->c;
     DebutEnvoi();
     taches = 0;
@@ -233,6 +242,7 @@ void Relever(std::function<void()> f) { ici->releve = std::move(f); }
 void Differer(std::function<void()> f) { ici->differes.push_back(std::move(f)); }
 void Soumettre() {
     Trace("envoi %u", ici->numero);
+    Poste poste(P_ENVOIS);
     if (file_perdue && !morte) Reparer();
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
     dkCmdBufReportCounter(cmd, DkCounter_Timestamp, gpu_reperes + (ici->numero % 64 * 2 + 1) * sizeof(Repere));
@@ -287,15 +297,17 @@ void Soumettre() {
 }
 void AttendreFin() {
     Soumettre();
+    Poste poste(P_ATTENTE);
     { std::unique_lock l(m_fin); c_fin.wait(l, [] { for (auto& p : partis) if (!p->fini) return false; return true; }); }
     Recolter(false);
 }
 void Respirer() {
     if (pas_a_pas && taches) AttendreFin();
-    if (emulateur && taches >= 60) Soumettre();       // sans lots, Ryujinx refuse un envoi de plusieurs centaines de calculs
+    if (emulateur && taches >= 60 && !Muet(1, 0)) Soumettre();       // sans lots, Ryujinx refuse un envoi de plusieurs centaines de calculs
     u64 debut; { std::lock_guard l(m_fin); debut = partis.empty() ? libre : partis.back()->anneau; } if (tete - debut > taille_anneau / 2) Soumettre(); }
 void Barriere(bool pleine) {
-    dkCmdBufBarrier(cmd, pleine ? DkBarrier_Full : DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+    pleine |= reglages[R_BARRIERES].valeur;
+    dkCmdBufBarrier(cmd, pleine ? DkBarrier_Full : DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | (pleine ? DkInvalidateFlags_L2Cache : 0)); // une copie passe par un autre moteur
     seq_barriere = seq_ecriture;
     mes.barrieres++;
 }
@@ -369,6 +381,7 @@ struct FileJeu { std::deque<Tache> t; u32 ce = 0, dc = 0, irq = 0; u64 attente =
 static FileJeu files[NFILES];
 static std::mutex m_files;
 static std::condition_variable c_reveil, c_vide;
+static int attendu;                                // appels à rendu_attendre en cours
 static u32 en_cours;
 static u32 R[0x10000];
 static u8 constantes[0x10000];
@@ -465,6 +478,7 @@ static bool Avancer(FileJeu* q, Suite* f, bool graphique, bool ce, bool force) {
         case 0x79: registres(0xC000); break;
         case 0x69: { // le jeu met la taille utile des cibles dans un NOP derrière leurs registres
             registres(0xA000);
+            contexte++;
             const u32 r = p[0] & 0xFFFF, k = n - 1, reste = c->n - (c->pc + 2);
             const auto indice = [&](u32 i) { return i + 1 < reste && p[1 + i] == 0xC0001000u ? p[2 + i] : 0; };
             for (u32 i = 0; i < 8; i++) if (r == 0x318 + 15 * i) cbd[i] = k == 14 || k == 13 || k == 11 ? indice(k) : 0; else if (r == 0x31F + 15 * i && k == 4) cbd[i] = indice(4);
@@ -490,7 +504,7 @@ static bool Avancer(FileJeu* q, Suite* f, bool graphique, bool ce, bool force) {
             if ((p[0] >> 8 & 15) == 1 && n >= 3) if (u64* z = (u64*)Cpu(A(p[1] & ~7u, p[2]))) for (int i = 0; i < 8; i++) __atomic_store_n(&z[2 * i], 1ull << 63 | mes.images << 20, __ATOMIC_RELEASE); // tout paraît visible
             break;
         case 0x50: Copier(p); break;
-        case 0x12: { u32 g[0x300]; memcpy(g, &R[0x2C00], sizeof g); ps4gnm::SetRegDefaults(R); memcpy(&R[0x2C00], g, sizeof g); break; }
+        case 0x12: { u32 g[0x300]; memcpy(g, &R[0x2C00], sizeof g); ps4gnm::SetRegDefaults(R), contexte++; memcpy(&R[0x2C00], g, sizeof g); break; }
         default: break;
         }
         switch (op) {
@@ -499,7 +513,7 @@ static bool Avancer(FileJeu* q, Suite* f, bool graphique, bool ce, bool force) {
         case 0x33: case 0x3F: c->pc += 1 + n; if (op == 0x3F || ce) Entrer(f, p, !graphique); continue;
         case 0x22: if (const u32* m = (const u32*)Cpu(A(p[0] & ~3u, p[1])); m && !*m) saut = p[n - 1] & 0x3FFF; break;
         case 0x81: if ((p[0] & 0xFFFF) + (n - 1) * 4 <= sizeof constantes) memcpy(constantes + (p[0] & 0xFFFF), p + 1, (n - 1) * 4); break;
-        case 0x83: { const u32 k = (p[1] & 0x7FFF) * 4; const u64 a = A(p[2], p[3]); if (k && Contigu(a, k) && (p[0] & 0xFFFF) + k <= sizeof constantes) memcpy(Cpu(a), constantes + (p[0] & 0xFFFF), k), rendu_memoire_ecrite(a, k); break; }
+        case 0x83: { const u32 k = (p[1] & 0x7FFF) * 4; const u64 a = A(p[2], p[3]); if (k && Contigu(a, k) && (p[0] & 0xFFFF) + k <= sizeof constantes) memcpy(Cpu(a), constantes + (p[0] & 0xFFFF), k), epoque++, rendu_memoire_ecrite(a, k); break; }
         case 0x80: { const u32 k = (p[2] & 0x7FFF) * 4; const u64 a = A(p[0], p[1]); if (k && Contigu(a, k) && (p[3] & 0xFFFF) + k <= sizeof constantes) memcpy(constantes + (p[3] & 0xFFFF), Cpu(a), k); break; }
         case 0x84: q->ce++; break;
         case 0x85: q->dc++; break;
@@ -516,16 +530,33 @@ static void ImageFinie() {
     Trace("MARQUE image %lu", mes.images);
     mes.images++;
     for (int i = 0; i < 6; i++) mes.mio[i] = (u32)(octets[i] >> 20);
+    Poste::Passer(poste_ici);
+    for (int i = 0; i < P_NOMBRE; i++) mes.postes[i] = (float)Ms(poste_t[i]), poste_t[i] = 0;
+    const int zcull = reglages[R_ZCULL].valeur;
     { std::lock_guard l(m_files); vues_mes = mes; for (int i = 0; i < R_NOMBRE; i++) if (demandes[i].nom) reglages[i].valeur = demandes[i].valeur, demandes[i].nom = nullptr; }
     const u64 k = mes.images;
     mes = {};
     mes.images = k;
+    contexte++;
+    if (reglages[R_ZCULL].valeur != zcull) { // se choisit à la création de la file
+        AttendreFin();
+        dkQueueWaitIdle(file_gpu);
+        dkQueueDestroy(file_gpu);
+        modele_file.flags = DkQueueFlags_Graphics | DkQueueFlags_Compute | (reglages[R_ZCULL].valeur ? 0 : DkQueueFlags_DisableZcull);
+        if (!(file_gpu = dkQueueCreate(&modele_file))) file_perdue = morte = true;
+        dkCmdBufClear(ici->c), AjouterMemoire(nullptr, ici->c, 0);
+        listes.clear();
+        cmd = ici->c;
+        DebutEnvoi();
+        Oublier();
+    }
     ImageDeDessinsSuivante();
     ImageSuivante();
 }
 static bool Executer(FileJeu* q, Tache* t, bool graphique, bool force) {
+    Poste poste(P_PAQUETS);
     PrendreEcrites();
-    if (!t->vu) t->vu = true, vidage++;
+    if (!t->vu) t->vu = true, vidage++, epoque++;           // le jeu a pu réécrire ses tables depuis l'envoi d'avant
     if (graphique) {
         for (;;) {
             const bool ce = Avancer(q, &t->ce, true, true, force);
@@ -566,9 +597,7 @@ static void Boucle(void*) {
         }
         if (fait) { creux = 0; continue; }
         const u64 h = armGetSystemTick();
-        bool libre_;
-        { std::lock_guard v(m_fin); libre_ = partis.empty(); }
-        if (taches && !libre_ && !reste && (!creux || Ms(h - creux) < 0.5)) { // le GPU a de quoi faire : la suite peut encore entrer dans cet envoi
+        if (taches && !reste && (!creux || Ms(h - creux) < 0.5)) { // la suite peut encore entrer dans cet envoi : chaque envoi coûte
             if (!creux) creux = h;
             c_reveil.wait_for(l, std::chrono::microseconds(100));
             continue;
@@ -578,8 +607,8 @@ static void Boucle(void*) {
         if (taches) Soumettre();                    // plus rien à lire : ce qui est prêt part, ses étiquettes avec
         Recolter(false);
         l.lock();
-        if (!en_cours) c_vide.notify_all();
-        if (reste) c_reveil.wait_for(l, std::chrono::microseconds(200)); else if (!en_cours && !arret) c_reveil.wait(l, [] { return en_cours || arret; });
+        if (!en_cours && attendu) c_vide.notify_all();
+        if (reste) c_reveil.wait_for(l, std::chrono::microseconds(200)); else if (!en_cours && !arret) c_reveil.wait(l, [] { return en_cours || arret || attendu; });
     }
 }
 static void Ajouter(int f, Tache&& t, u32 irq) { std::lock_guard l(m_files); files[f].irq = irq; files[f].t.push_back(std::move(t)); en_cours++; c_reveil.notify_one(); }
@@ -606,7 +635,7 @@ static bool OuvrirEcran() {
 int rendu_init(const RenduConfig* c) {
     cfg = *c;
 #ifdef TRACE
-    if (emulateur) trace_fichier = fopen("sdmc:/switch/tlou-suite/trace.txt", "w"), muet = 0;
+    if (emulateur && access("sdmc:/switch/tlou-suite/tracer.txt", F_OK) == 0) trace_fichier = fopen("sdmc:/switch/tlou-suite/trace.txt", "w"), muet = 0;
     if (FILE* f = emulateur ? fopen("sdmc:/switch/tlou-suite/muet.txt", "r") : nullptr) fscanf(f, "%d %d %d", &muet, &borne_a, &borne_b), fclose(f);
 #endif
     DkDeviceMaker dm;
@@ -660,13 +689,14 @@ void rendu_ecrans(uint32_t, uint32_t, const RenduEcran*) {}
 void rendu_presenter(uint64_t a, void (*atteint)(void*), void (*affiche)(void*), void* d) { Tache t; t.presente = true, t.ecran = a, t.atteint = atteint, t.affiche = affiche, t.donnee = d; Ajouter(GRAPHIQUE, std::move(t), 0x40); }
 void rendu_etiquette_changee(void) { c_reveil.notify_one(); }
 void rendu_attendre(void) {
-    { std::unique_lock l(m_files); c_vide.wait(l, [] { return !en_cours; }); }
+    { std::unique_lock l(m_files); attendu++; c_reveil.notify_one(); c_vide.wait(l, [] { return !en_cours; }); attendu--; }
     std::unique_lock l(m_fin);
     c_fin.wait(l, [] { for (auto& p : partis) if (!p->fini) return false; return true; });
 }
 void rendu_test_pas(bool oui) { pas_a_pas = oui; }
 uint32_t rendu_test_pannes(void) { return pannes; }
 bool rendu_test_mort(void) { return morte; }
+void* rendu_test_fil(void) { return &fil; }
 // Le GPU lit et écrit-il bien la mémoire du jeu, et la lit-il à zéro là où rien n'est placé ? `a` : 2 Mio placés et libres. Avant tout envoi du jeu.
 bool rendu_test_memoire(uint64_t a) {
     rendu_attendre();

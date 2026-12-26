@@ -1,10 +1,10 @@
 # Dans l'image devkitpro/devkita64. Montages : /r (tools), /olympus, /gcn, /spirv-cross, /t (bibliotheques.sh et gnm.sh).
-# make            tlou-suite.nro ; make DEBUG=1 : deko3d avec vérifications
+# make            tlou-suite.nro ; make DEBUG=1 : deko3d avec vérifications ; DEBUG=1 MESURE=1 : outils de mise au point, deko3d sans vérifications
 ,:=,
 include $(DEVKITPRO)/libnx/switch_rules
-APP_TITLE := TLOU essai 5
+APP_TITLE := TLOU essai 7
 APP_AUTHOR := thcolin
-APP_VERSION := 5
+APP_VERSION := 7
 R := /r/portage/rendu
 NOM := tlou-suite$(if $(DEBUG),-debug)
 O := obj$(if $(DEBUG),-debug)
@@ -20,7 +20,7 @@ NUS := plein.vert lisser.frag catmull.frag agrandir.frag copier.frag
 $(NOM).nro: $(NOM).elf $(NOM).nacp
 	elf2nro $< $@ --icon=$(LIBNX)/default_icon.jpg --nacp=$(NOM).nacp
 $(NOM).elf: $(OBJ)
-	$(CXX) $(LDFLAGS) $^ /t/librendu-tiers.a -L$(PORTLIBS)/lib -L$(LIBNX)/lib -ldeko3d$(if $(DEBUG),d) -lz -lnx -lm -o $@
+	$(CXX) $(LDFLAGS) $^ /t/librendu-tiers.a -L$(PORTLIBS)/lib -L$(LIBNX)/lib -ldeko3d$(if $(DEBUG),$(if $(MESURE),,d)) -lz -lnx -lm -o $@
 $(O)/%.dksh: $(R)/shaders/%
 	@mkdir -p $(O)
 	uam -s $(patsubst .%,%,$(suffix $*)) -o $@ $<

@@ -28,8 +28,8 @@ u32 __nx_applet_exit_mode = 0;
 }
 extern bool emulateur;
 #define DOSSIER "sdmc:/switch/tlou-suite/"
-#define ESSAI 5
-#define TITRE "TLOU essai 5"
+#define ESSAI 7
+#define TITRE "TLOU essai 7"
 static u64 t_debut;
 static double Ms(u64 t) { return t * 1000.0 / armGetSystemTickFreq(); }
 static void Dire(const char* f, ...) {
@@ -44,30 +44,41 @@ static void Dire(const char* f, ...) {
     mutexUnlock(&m);
 }
 // Une fenêtre du système : elle s'affiche même quand le GPU ne répond plus à l'application.
-static void Montrer(const char* phrase) {
-    Dire("CONCLUSION : %s", phrase);
+static void Montrer(const char* etat, const char* phrase) {
+    Dire("CONCLUSION : %s. %s", etat, phrase);
     ErrorApplicationConfig c;
-    char l[400];
-    snprintf(l, sizeof l, "%s\n\nTu as bien fait, il n'y a rien à relancer. Le journal est complet.", phrase);
-    if (R_SUCCEEDED(errorApplicationCreate(&c, TITRE " : fini", l))) errorApplicationSetNumber(&c, ESSAI), errorApplicationShow(&c);
+    char t[80], l[400];
+    snprintf(t, sizeof t, TITRE " : %s", etat);
+    snprintf(l, sizeof l, "%s\n\n%s\n\nTu as bien fait, il n'y a rien à relancer. Le journal dit où.", t, phrase);
+    if (R_SUCCEEDED(errorApplicationCreate(&c, t, l))) errorApplicationSetNumber(&c, ESSAI), errorApplicationShow(&c);
 }
 extern "C" {
+void _start(void);
 alignas(16) u8 __nx_exception_stack[0x10000];
 u64 __nx_exception_stack_size = sizeof __nx_exception_stack;
-extern char __start__;
 void __libnx_exception_handler(ThreadExceptionDump* c) {
-    static bool encore;                          // le journal peut être tenu par le fil qui vient de tomber : un fichier à part d'abord
+    static bool encore;
+    const u64 base = (u64)&_start;               // début du programme : ces décalages se donnent tels quels à addr2line
     if (!encore) {
         encore = true;
-        if (FILE* f = fopen(DOSSIER "plantage.txt", "w")) {
-            fprintf(f, "erreur 0x%x, pc +0x%lx, lr +0x%lx, adresse 0x%lx, sp 0x%lx\n", c->error_desc, c->pc.x - (u64)&__start__, c->lr.x - (u64)&__start__, c->far.x, c->sp.x);
-            for (u64 fp = c->fp.x, i = 0; fp && i < 24; i++, fp = *(u64*)fp) fprintf(f, "+0x%lx\n", ((u64*)fp)[1] - (u64)&__start__);
-            fclose(f);
+        g_gow3_log_file ? (void)0 : (void)(g_gow3_log_file = fopen(DOSSIER "journal-essai7.txt", "a"));
+        if (FILE* f = g_gow3_log_file) { // sans le verrou du journal : le fil tombé le tient peut-être
+            fprintf(f, "PLANTAGE : erreur 0x%x, adresse 0x%lx, programme en 0x%lx\n  pc +0x%lx\n  lr +0x%lx\n", c->error_desc, c->far.x, base, c->pc.x - base, c->lr.x - base);
+            for (int i = 0; i < 29; i++) fprintf(f, "  x%d %lx%s", i, c->cpu_gprs[i].x, i % 6 == 5 ? "\n" : "");
+            fprintf(f, "\n");
+            fflush(f);
+            u64 fp = c->fp.x;
+            for (int i = 0; i < 30 && fp && !(fp & 7); i++) {
+                MemoryInfo m; u32 p;
+                if (R_FAILED(svcQueryMemory(&m, &p, fp)) || !(m.perm & Perm_R)) break;
+                fprintf(f, "  +0x%lx\n", ((u64*)fp)[1] - base);
+                fp = *(u64*)fp;
+            }
+            fflush(f);
         }
+        ErrorApplicationConfig e;
+        if (R_SUCCEEDED(errorApplicationCreate(&e, TITRE " : PLANTAGE", TITRE " : PLANTAGE\n\nLe programme s'est arrêté sur une erreur, avant la fin.\n\nTu as bien fait, il n'y a rien à relancer. Le journal dit où."))) errorApplicationSetNumber(&e, ESSAI), errorApplicationShow(&e);
     }
-    Dire("PLANTAGE : erreur 0x%x, pc +0x%lx, lr +0x%lx, adresse 0x%lx", c->error_desc, c->pc.x - (u64)&__start__, c->lr.x - (u64)&__start__, c->far.x);
-    static bool deja;
-    if (!deja) deja = true, Montrer("Le programme s'est arrêté sur une erreur du processeur.");
     if (g_gow3_log_file) fclose(g_gow3_log_file);
     svcExitProcess();
 }
@@ -198,7 +209,8 @@ static bool Continuer() {
     return true;
 }
 static bool bloque;                                         // le rendu ne rend plus la main
-struct Bilan { const char* nom; double cpu, gpu, cache, pire, attente; u32 n; };
+struct Bilan { const char* nom; double cpu, gpu, cache, pire, attente; u32 n; double postes[P_NOMBRE], envois, barrieres, tables, evitees, etats, tardifs; };
+static const char* const noms_postes[P_NOMBRE] = {"attente", "paquets", "shaders", "tables", "état", "liaisons", "sommets", "textures", "cache", "envois"};
 // Une fois la suite. `images` : dossier et préfixe des images à garder, ou nul.
 static bool Passer(const char* images, int seule, Bilan* b, std::vector<RenduMesures>* detail) {
     int k = 0;
@@ -229,7 +241,8 @@ static bool Passer(const char* images, int seule, Bilan* b, std::vector<RenduMes
             RenduMesures m;
             rendu_mesures(&m);
             if (detail) detail->push_back(m), Dire("image %d passée", k);
-            if (b && m.images) b->cpu += m.cpu_ms, b->gpu += m.gpu_ms, b->cache += m.cache_ms, b->pire = std::max(b->pire, m.gpu_ms), b->n++;
+            if (b && m.images) b->cpu += m.cpu_ms, b->gpu += m.gpu_ms, b->cache += m.cache_ms, b->pire = std::max(b->pire, m.gpu_ms), b->n++, b->envois += m.envois, b->barrieres += m.barrieres, b->tables += m.tables, b->evitees += m.tables_evitees, b->etats += m.etats_evites, b->tardifs += m.sommets_tardifs;
+            if (b && m.images) for (int i = 0; i < P_NOMBRE; i++) b->postes[i] += m.postes[i];
             if (garder) { char n[160]; snprintf(n, sizeof n, "%s_%02d.bmp", images, k); Ecrire(n, releve); }
             k++;
             if (!Continuer()) return false;
@@ -240,23 +253,53 @@ static bool Passer(const char* images, int seule, Bilan* b, std::vector<RenduMes
     }
     return true;
 }
+// Profileur : où en est le fil de rendu, toutes les demi-millisecondes. profil.bin : couples (pc, lr) relatifs au programme.
+static std::vector<u32> releves;
+static std::atomic<bool> profiler;
+static void Profiler(void*) {
+    Thread* t = (Thread*)rendu_test_fil();
+    while (profiler) {
+        svcSleepThread(500000);
+        ThreadContext c;
+        if (releves.size() + 2 > releves.capacity() || R_FAILED(threadPause(t))) continue;
+        if (R_SUCCEEDED(threadDumpContext(&c, t))) releves.push_back((u32)(c.pc.x - (u64)&_start)), releves.push_back((u32)(c.lr - (u64)&_start));
+        threadResume(t);
+    }
+}
+static bool Profil() {
+    static Thread t;
+    releves.reserve(1 << 17);
+    profiler = true;
+    if (R_FAILED(threadCreate(&t, Profiler, nullptr, nullptr, 1 << 16, 0x20, 2)) || R_FAILED(threadStart(&t))) return true;
+    bool ok = true;
+    for (int i = 0; ok && i < 6; i++) ok = Passer(nullptr, -1, nullptr, nullptr);
+    profiler = false;
+    threadWaitForExit(&t), threadClose(&t);
+    if (FILE* f = fopen(DOSSIER "profil.bin", "wb")) fwrite(releves.data(), 4, releves.size(), f), fclose(f);
+    Dire("profil : %zu relevés", releves.size() / 2);
+    return ok;
+}
 struct Essai { const char *nom, *cle; int valeur; const char* cle2; int valeur2; };
 static const Essai essais[] = {
-    {"réglage par défaut : 960x540, tissu, variante 8", nullptr, 0, nullptr, 0},
+    {"réglage par défaut", nullptr, 0, nullptr, 0},
+    {"sans compression", "compression", 0, nullptr, 0},
+    {"sans Zcull", "zcull", 0, nullptr, 0},
+    {"barrières toujours pleines", "barrieres", 1, nullptr, 0},
+    {"sommets calculés tout de suite, un par un", "directs", 1, nullptr, 0},
+    {"profondeur égale tolérante", "egalite", 1, nullptr, 0},
     {"tissu figé", "tissu", 0, nullptr, 0},
     {"tissu une image sur deux", "tissu", 2, nullptr, 0},
     {"avec occlusion ambiante", "ao", 1, nullptr, 0},
     {"avec les effets de fin", "effets", 1, nullptr, 0},
-    {"ombres pleines", "ombres", 1, nullptr, 0},
     {"1280x720", "echelle", 1000, nullptr, 0},
     {"textures : 160 Mio au plus", "textures_mio", 160, nullptr, 0},
 };
-static int Defaut(const char* c) { return !strcmp(c, "tissu") ? 1 : !strcmp(c, "echelle") ? 750 : !strcmp(c, "textures_mio") ? 220 : 0; }
+static int Defaut(const char* c) { return !strcmp(c, "tissu") || !strcmp(c, "compression") || !strcmp(c, "zcull") ? 1 : !strcmp(c, "echelle") ? 750 : !strcmp(c, "textures_mio") ? 220 : 0; }
 
 int main(int, char**) {
     t_debut = armGetSystemTick();
     mkdir("sdmc:/switch", 0777), mkdir("sdmc:/switch/tlou-suite", 0777), mkdir("sdmc:/switch/tlou-suite/images", 0777);
-    g_gow3_log_file = fopen(DOSSIER "journal-essai5.txt", "w");
+    g_gow3_log_file = fopen(DOSSIER "journal-essai7.txt", "w");
     remove(DOSSIER "panne.txt");
     memset(&g_settings, 0, sizeof g_settings);
     g_settings.cpu_mhz = 1785, g_settings.gpu_mhz = 768, g_settings.mem_mhz = 1600, g_settings.clock_mode = GOW3_CLOCK_PROJECT;
@@ -266,7 +309,7 @@ int main(int, char**) {
     u32 seuls = ~0u;
     if (FILE* f = fopen(DOSSIER "emulateur.txt", "r")) { emulateur = true; if (fscanf(f, "%x", &seuls) != 1) seuls = ~0u; fclose(f); }
     if (!emulateur && appletGetAppletType() != AppletType_Application) { // 2 Gio à prendre : l'album n'en donne que 0,4
-        Montrer("Pas assez de mémoire : ouvre le menu homebrew en gardant R appuyé pendant le lancement d'un jeu, puis lance " TITRE ".");
+        Montrer("PAS LANCÉ", "Pas assez de mémoire : ouvre le menu homebrew en gardant R appuyé pendant le lancement d'un jeu, puis lance " TITRE ".");
         return 0;
     }
     nx_clock_tick(nullptr, 0);
@@ -285,6 +328,11 @@ int main(int, char**) {
         size_t pages = 0;
         for (auto& e : evs) { images += e.type == 6; pages += e.pages.size(); }
         Dire("suite chargée en %.1f s : %u images, %zu appels, %zu pages, %lu Mio de mémoire du jeu placés", Ms(armGetSystemTick() - a) / 1000, images, evs.size(), pages, mio_places);
+        if (FILE* f = fopen(DOSSIER "reglages.txt", "r")) { // « nom valeur » par ligne, pour essayer sans recompiler
+            char n[32];
+            for (int v; fscanf(f, "%31s %d", n, &v) == 2;) Dire("réglage %s = %d%s", n, v, rendu_regler(n, v) ? "" : " : inconnu");
+            fclose(f);
+        }
         ok = EtatInitial();
         const bool memoire = ok;
         std::vector<RenduMesures> d;
@@ -326,9 +374,16 @@ int main(int, char**) {
             RenduMesures m;
             rendu_mesures(&m);
             Dire("RÉSULTAT %2zu %-50s GPU %6.2f ms (pire %6.2f), processeur %6.2f dont cache %5.2f ; %u Mio ; horloges %u/%u/%u", e + 1, x.nom, b.gpu, b.pire, b.cpu, b.cache, m.mio[0] + m.mio[1] + m.mio[2] + m.mio[3] + m.mio[4] + m.mio[5], nx_clock_get_mhz(0), nx_clock_get_mhz(1), nx_clock_get_mhz(2));
+            if (b.n) {
+                std::string l;
+                char k[60];
+                for (int i = 1; i < P_NOMBRE; i++) snprintf(k, sizeof k, "%s%s %.1f", i > 1 ? ", " : "", noms_postes[i], b.postes[i] / b.n), l += k;
+                Dire("   processeur par poste, ms : %s ; par image : %.0f envois, %.0f barrières, %.0f tables lues et %.0f reprises, %.0f états repris, %.0f sommets lancés trop tard", l.c_str(), b.envois / b.n, b.barrieres / b.n, b.tables / b.n, b.evitees / b.n, b.etats / b.n, b.tardifs / b.n);
+            }
             if (x.cle) rendu_regler(x.cle, Defaut(x.cle));
         }
     }
+    if (ok && !rendu_test_mort()) Bandeau("Relevé du processeur", "Ne touche à rien : TERMINÉ s'affichera à la fin.", 0.98f), ok = Profil();
     char fin[300];
     const u32 pannes = r ? 0 : rendu_test_pannes();
     if (r) snprintf(fin, sizeof fin, "Le rendu n'a pas démarré (%d).", r);
@@ -336,7 +391,7 @@ int main(int, char**) {
     else if (!ok) snprintf(fin, sizeof fin, evs.empty() ? "Le fichier suite.tls manque ou est abîmé." : "Arrêté avant la fin, %u pannes du GPU.", pannes);
     else if (pannes) snprintf(fin, sizeof fin, "Allé au bout. Le GPU s'est arrêté %u fois, %u travaux fautifs trouvés.", pannes, fautifs);
     else snprintf(fin, sizeof fin, "Tout est passé, sans aucune panne du GPU.");
-    if (r || bloque || rendu_test_mort()) { Montrer(fin); if (g_gow3_log_file) fclose(g_gow3_log_file); svcExitProcess(); }
+    if (r || bloque || rendu_test_mort()) { Montrer("ARRÊTÉ AVANT LA FIN", fin); if (g_gow3_log_file) fclose(g_gow3_log_file); svcExitProcess(); }
     Dire(ok ? "TERMINÉ" : "ARRÊTÉ AVANT LA FIN");
     Dire("CONCLUSION : %s", fin);
     Rectangle(0, 0, 1280, 720, NOIR);

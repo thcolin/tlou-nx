@@ -72,6 +72,7 @@ struct Lien { u32 desc; Surface* s; Texture* t; u32 generation, image; };
 static std::unordered_map<Cle, Lien, HachCle> vues;
 static std::unordered_map<u64, u32> samplers;
 static u32 nsamplers, generation = 1, vue_nulle;
+u32 generation_surfaces;                                    // change dès qu'une surface naît, meurt ou se refait
 static u32 Descripteur(const DkImageView& v, bool stockage) {
     if (libres.empty()) { NonGere("plus de descripteur d'image"); return 0; }
     const u32 d = libres.back();
@@ -92,6 +93,7 @@ Surface* SurfaceA(u64 a) {
     return st != stencils.end() && (it = surfaces.find(st->second)) != surfaces.end() ? it->second.get() : nullptr;
 }
 static void Oter(std::unique_ptr<Surface>& s) {
+    generation_surfaces++;
     const Zone z = s->zone;
     Differer([z] { RendreZone(z); });
     if (auto it = vues_surfaces.find(s->adresse); it != vues_surfaces.end()) Lacher(it->second), vues_surfaces.erase(it);
@@ -104,7 +106,7 @@ Surface* SurfacePour(u64 a, u32 l, u32 h, u32 couches, u32 format, bool profonde
     auto n = std::make_unique<Surface>();
     Surface& s = *n;
     s.adresse = a, s.l = l, s.h = h, s.couches = c && c->l == l ? std::max(couches, c->couches) : couches, s.format = format;
-    s.profondeur = profondeur, s.stockage = stockage || (c && c->l == l && c->stockage), s.generation = ++generation;
+    s.profondeur = profondeur, s.stockage = stockage || (c && c->l == l && c->stockage), s.generation = ++generation, generation_surfaces++;
     s.ech = !s.stockage && l == 1280 && h == 720 ? reglages[R_ECHELLE].valeur / 1000.f : profondeur && format == DkImageFormat_Z16 && l >= 2048 && reglages[R_OMBRES].valeur == 0 ? 0.5f : 1.f;
     s.rl = (u32)(l * s.ech), s.rh = (u32)(h * s.ech);
     DkImageLayoutMaker m;
@@ -152,6 +154,7 @@ u32 VueSurface(Surface* s) {
 }
 void NoterStencil(Surface* s, u64 a) { if (a && s->stencil != a) s->stencil = a, stencils[a] = s->adresse; }
 void CopieDeSurface(Surface* de, Surface* vers) {
+    Trace("COPIEE surface 0x%lx %ux%u f%u vers 0x%lx %ux%u f%u", de->adresse, de->rl, de->rh, de->format, vers->adresse, vers->rl, vers->rh, vers->format);
     Barriere(true);
     const DkImageView a = VueCible(de, 0), b = VueCible(vers, 0);
     const DkImageRect r{0, 0, 0, de->rl, de->rh, 1};
@@ -175,6 +178,7 @@ static u32 Empreinte(u64 a, u32 n) { // une ligne de cache tous les 1/32 : voit 
     return (u32)(h ^ h >> 32);
 }
 static bool Envoyer(Texture& t, const ps4gnm::ImageDesc& im, const ps4gnm::SurfaceDesc& sd, const ps4gnm::SurfaceLayout& sl) {
+    Poste poste(P_TEXTURES);
     const u64 t0 = armGetSystemTick();
     const u8* pave = nullptr;
     std::vector<u8> recolle;
@@ -219,6 +223,7 @@ static Texture* TextureDe(const ps4gnm::ImageDesc& im) {
     const ps4gnm::SurfaceDesc sd = im.ToSurfaceDesc(false);
     ps4gnm::SurfaceLayout sl;
     if (!ps4gnm::ComputeSurfaceLayout(sd, &sl) || !Cpu(im.address)) { NonGere(Cpu(im.address) ? "disposition de texture" : "texture hors de la mémoire placée"); if (t) return t.get(); textures.erase(c); return nullptr; }
+    Poste poste(P_TEXTURES);
     const u32 e = Empreinte(im.address, sl.total_size);
     if (t) {
         t->verifie = t->derniere = image;

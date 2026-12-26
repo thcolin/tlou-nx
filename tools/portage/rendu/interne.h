@@ -16,7 +16,7 @@
 #include "prive.h"
 
 struct Reglage { const char* nom; int valeur; };
-enum { R_ECHELLE, R_TISSU, R_OMBRES, R_AO, R_EFFETS, R_LISSER, R_AGRANDIR, R_COMPRESSION, R_TEXTURES_MIO, R_CACHE_CPU, R_NOMBRE };
+enum { R_ECHELLE, R_TISSU, R_OMBRES, R_AO, R_EFFETS, R_LISSER, R_AGRANDIR, R_COMPRESSION, R_TEXTURES_MIO, R_CACHE_CPU, R_BARRIERES, R_DIRECTS, R_EGALITE, R_ZCULL, R_NOMBRE };
 extern Reglage reglages[R_NOMBRE];
 extern RenduConfig cfg;
 extern RenduMesures mes;
@@ -24,6 +24,16 @@ extern bool emulateur;
 void Dire(const char* f, ...) __attribute__((format(printf, 1, 2)));
 void NonGere(const char* f, ...) __attribute__((format(printf, 1, 2)));   // compté, dit une fois
 inline double Ms(u64 t) { return t * 1000.0 / 19200000.0; }
+
+// ---- où passe le temps du fil de rendu : un seul poste court à la fois
+extern u64 poste_t[P_NOMBRE], poste_h;
+extern int poste_ici;
+struct Poste {
+    int avant;
+    static void Passer(int p) { const u64 h = armGetSystemTick(); poste_t[poste_ici] += h - poste_h, poste_h = h, poste_ici = p; }
+    explicit Poste(int p) : avant(poste_ici) { Passer(p); }
+    ~Poste() { Passer(avant); }
+};
 
 // ---- mémoire du jeu : 8,3 Gio d'adresses réservées au GPU (la mémoire flexible du jeu finit à 0x1214000000), où chaque bloc de 2 Mio placé vient à sa place
 constexpr u64 JEU = 0x1000000000ull, JEU_TAILLE = 0x214000000ull;
@@ -42,6 +52,7 @@ void Retirer(u64 a, u64 n);
 void MarquerGpu(u64 a, u64 n, u32 seq);
 u32 EcritPar(u64 a, u64 n);                      // plus récente écriture du GPU dans la plage, 0 si aucune
 void Propre(u64 a, u64 n);                       // le GPU va lire : les écritures du processeur sortent de son cache
+extern u32 epoque;                                // change dès que l'origine d'une page peut avoir changé
 extern u32 vidage;                                // numéro de l'envoi du jeu : une page se vide une fois par envoi
 extern u32 seq_ecriture, seq_fini;               // numéros d'écriture : le dernier donné, le dernier que le GPU a terminé
 
@@ -64,7 +75,7 @@ void Differer(std::function<void()> f);        // fait quand le GPU a fini l'env
 void Soumettre();
 void AttendreFin();                              // envoie, et attend tout ce qui est parti
 struct TravailVu { bool calcul; u32 numero, a, b; };
-extern u32 dernier_lot;
+extern u32 dernier_lot, numero_envoi;
 extern TravailVu travail_vu;                     // pour nommer une panne
 void Barriere(bool pleine = false);
 extern u32 seq_barriere;                         // écritures couvertes par la dernière barrière
@@ -114,12 +125,13 @@ struct Compile {
     std::unique_ptr<Compile> lot;                // même programme, calculs regroupés
     void* objet;                                 // gcn_shader
     u32 role;
+    u64 tables;                                  // empreinte du programme de lecture des tables
 };
 enum { ROLE_AUCUN, ROLE_TISSU, ROLE_AO, ROLE_AO_FLOU, ROLE_CAPSULES, ROLE_CAPSULES_DESSIN, ROLE_CAPSULES_FLOU, ROLE_PREPARE, ROLE_VITESSE, ROLE_BLOOM, ROLE_TON, ROLE_FLOU, ROLE_MOUVEMENT, ROLE_COMPOSITION, ROLE_ECRAN, ROLE_COPIE };
 bool OuvrirPack(const char* chemin);
 Compile* EtagePour(const u32* regs, int stade);  // nul : pas encore prêt
 bool ChargerCode(DkShader* s, const void* dksh, u32 n, bool tot);
-bool Aplatir(const Compile& e, const u32* ud, u32* plat, u64 code);
+const u32* Aplatir(const Compile& e, const u32* ud, int stade); // tables du jeu mises à plat ; garde le dernier résultat de chaque stade
 void FermerShaders();
 
 // ---- dessins
@@ -128,6 +140,7 @@ void Dessiner(const u32* regs, u32 op, const u32* p, u64 base_index, u32 type_in
 void Calculer(const u32* regs, const u32* sh, u32 x, u32 y, u32 z);
 void EcritureMeta(u64 a, u64 n);
 void Presenter(u64 adresse);
+extern u32 contexte;                             // change à chaque écriture des registres de contexte
 void Oublier();                                  // rien n'est lié
 void ExecuterLot(const std::vector<Travail_*>& l);
 extern DkGpuAddr gpu_gds;

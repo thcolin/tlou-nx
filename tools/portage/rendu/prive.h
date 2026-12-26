@@ -5,10 +5,13 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+enum { P_ATTENTE, P_PAQUETS, P_SHADERS, P_TABLES, P_ETAT, P_LIAISONS, P_SOMMETS, P_TEXTURES, P_CACHE, P_ENVOIS, P_NOMBRE };
 typedef struct {
     uint64_t images;
     double cpu_ms, gpu_ms;               // dernière image : travail du fil de rendu, du premier au dernier travail du GPU
     double cache_ms;                     // dont vidage du cache du processeur
+    float postes[P_NOMBRE];              // ms du fil de rendu, par poste
+    uint32_t tables, tables_evitees, etats_evites, sommets_tardifs;
     double textures_ms;                  // dont textures converties
     uint32_t dessins, calculs, lots, sommets_remis, sommets_lances, barrieres, trous, envois;
     uint32_t copies_tables;              // valeurs calculées par le GPU et copiées pour lui dans les constantes
@@ -18,7 +21,8 @@ typedef struct {
 } RenduMesures;
 void rendu_mesures(RenduMesures *m);
 /* Noms : echelle (en millièmes), tissu, ombres, ao, effets, lisser, agrandir (0 bilinéaire, 1 bicubique, 2 suivi d'arêtes),
- * compression, textures_mio, cache_cpu. Prend effet à l'image suivante ; faux si le nom est inconnu. */
+ * compression, textures_mio, cache_cpu, barrieres (1 : toujours pleines), directs (1 : sommets calculés tout de suite, un par un),
+ * egalite (1 : profondeur égale tolérante), zcull. Prend effet à l'image suivante ; faux si le nom est inconnu. */
 bool rendu_regler(const char *nom, int valeur);
 /* Banc d'essai : mémoire à zéro pour la mémoire du jeu, 900 Mio en tout, par blocs de 2 Mio. */
 uint8_t *rendu_test_reserver(uint64_t taille);
@@ -33,6 +37,7 @@ void rendu_test_bandeau(const uint32_t *pixels, uint32_t hauteur);
 void rendu_test_pas(bool oui);
 uint32_t rendu_test_pannes(void);
 bool rendu_test_mort(void);
+void *rendu_test_fil(void);                      // Thread * du rendu, pour le profileur
 bool rendu_test_memoire(uint64_t adresse);
 extern const char *rendu_pack, *rendu_repli;     // chemins : shaders compilés d'avance, shaders compilés sur place
 #ifdef __cplusplus

@@ -1,6 +1,7 @@
 // Dessins et calculs du jeu : état, liaisons, sommets animés à la demande, effacements rapides, fin d'image.
 #include <map>
 #include <math.h>
+#include <tuple>
 #include "interne.h"
 #include "ps4_gnm_resources.h"
 #include "../../rejeu-image/commun/srt.h"
@@ -10,14 +11,15 @@ u32 FormatDeMetal(u32 mtl);
 
 static float F(u32 v) { float f; memcpy(&f, &v, 4); return f; }
 static u32 U(float v) { u32 f; memcpy(&f, &v, 4); return f; }
-alignas(16) static u32 plat[16384];
 struct Retouche { u64 a; u32 mot, n, seq; };                      // valeur que le GPU n'a pas encore écrite quand le processeur la lit
-static std::vector<Retouche> retouches;
+struct Aplat { alignas(16) u32 p[16384]; std::vector<Retouche> r; size_t base; u64 tables; u32 ud[16], epoque; }; // base : retouches des tables, avant celles des constantes
+static Aplat aplats[3];                                            // sommets, pixels, calcul
+static Aplat* ap = aplats;
 DkGpuAddr gpu_gds;
 static u8* cpu_gds;
 
 // ---------------------------------------------------------------- sommets remis à plus tard
-struct Travail_ { Compile* e; u32 t[96]; u64 gpu[12]; std::vector<u8> os[2]; u8 os_de[2], nos; u64 sortie; u32 octets, elements, image; bool lance; };
+struct Travail_ { Compile* e; u32 t[96]; u64 gpu[12], lu[12]; u64 os_a[2]; u32 os_n[2]; u8 os_de[2], nos; u32 envoi; u64 sortie; u32 octets, elements, image; bool lance; };
 static std::map<u64, std::unique_ptr<Travail_>> remis;            // par adresse de sortie ; les plages ne se recouvrent pas
 static void Exiger(u64 a, u64 n) {
     a &= 0xFFFFFFFFFFull;
@@ -29,19 +31,34 @@ static void Exiger(u64 a, u64 n) {
         if (t.sortie + t.octets <= a) break;
         if (t.lance) continue;
         if (t.image == ~0u) { NonGere("sommets lus après leur abandon"); continue; }
-        t.lance = true;
+        t.lance = true, t.envoi = numero_envoi;
+        if (t.image != (u32)mes.images) mes.sommets_tardifs++;         // lu à une image suivante : ses entrées ont pu changer
+        for (u32 k = 0; k < 12; k++) if (t.gpu[k] && t.lu[k]) Propre(t.lu[k], t.t[12 + t.e->tampons[k].unite]);
         MarquerGpu(t.sortie, t.octets, LancerDansTrou(&t));
         mes.sommets_lances++;
     }
 }
 void ImageDeDessinsSuivante() {
     const u32 image = (u32)mes.images;
-    for (auto& [a, t] : remis) if (t->image != ~0u && image - t->image > 4) t->image = ~0u, t->os[0] = {}, t->os[1] = {};
+    for (auto& [a, t] : remis) if (t->image != ~0u && image - t->image > 4) t->image = ~0u;
 }
 
+// D'où vient une page de 4 Kio du jeu. Les tables relisent toujours les mêmes : la réponse sert tant que rien n'a bougé.
+struct PageVue { u64 page; const u8* cpu; u32 seq, epoque; bool remise; };
+static PageVue& Page(u64 a) {
+    static PageVue vues[512];
+    const u64 p = a >> 12;
+    PageVue& v = vues[p & 511];
+    if (v.page == p && v.epoque == epoque) return v;
+    v = {p, Cpu(p << 12), EcritPar(p << 12, 4096), epoque, false};
+    if (v.cpu && v.seq && v.seq <= seq_fini) armDCacheFlush((void*)v.cpu, 4096); // écrite par le GPU : la copie du processeur est vieille
+    if (!remis.empty()) { auto it = remis.upper_bound((p << 12) + 4095); if (it != remis.begin()) { --it; v.remise = it->second->sortie + it->second->octets > p << 12; } }
+    return v;
+}
 static const u32* Lire(u64 a, u32 n) {
     a &= 0xFFFFFFFFFFull;
-    if (const u32 s = EcritPar(a, n); s && s <= seq_fini && Contigu(a, n)) armDCacheFlush(Cpu(a), n); // écrit par le GPU : la copie du processeur est vieille
+    if ((a & 4095) + n <= 4096) { const PageVue& v = Page(a); return v.cpu ? (const u32*)(v.cpu + (a & 4095)) : nullptr; }
+    for (u64 p = a & ~4095ull; p < a + n; p += 4096) Page(p);
     if (Contigu(a, n)) return (const u32*)Cpu(a);
     static u32 b[2][1024];
     static int k;
@@ -51,39 +68,50 @@ static const u32* Lire(u64 a, u32 n) {
     return (const u32*)o;
 }
 static void Noter(u32 mot, u64 a, u32 n) {
-    Exiger(a, n * 4);
-    if (const u32 s = EcritPar(a, n * 4); s > seq_fini) retouches.push_back({a, mot, n, s});
+    a &= 0xFFFFFFFFFFull;
+    u32 s = 0;
+    for (u64 p = a & ~4095ull; p < a + n * 4; p += 4096) {
+        if (Page(p).remise) Exiger(a, n * 4);
+        s = std::max(s, Page(p).seq);
+    }
+    if (s > seq_fini) ap->r.push_back({a, mot, n, s});
 }
-bool Aplatir(const Compile& e, const u32* ud, u32* p, u64) {
+const u32* Aplatir(const Compile& e, const u32* ud, int stade) {
+    ap = &aplats[stade];
+    if (ap->tables == e.tables && ap->epoque == epoque && !memcmp(ap->ud, ud, 64)) { ap->r.resize(ap->base); mes.tables_evitees++; return ap->p; }
+    Poste poste(P_TABLES);
+    mes.tables++;
     for (int essai = 0;; essai++) {
-        retouches.clear();
-        memcpy(p, ud, 64);
-        if (e.r.i.plat > 16) memset(p + 16, 0, (e.r.i.plat - 16) * 4);
-        if (e.r.i.nprog && !srt_executer(e.prog, e.r.i.nprog, ud, p, Lire, Noter)) NonGere("opération de table inconnue, shader %08x", e.r.i.hash);
-        if (retouches.empty() || essai) return true;
+        ap->r.clear();
+        memcpy(ap->p, ud, 64);
+        if (e.r.i.plat > 16) memset(ap->p + 16, 0, (e.r.i.plat - 16) * 4);
+        if (e.r.i.nprog && !srt_executer(e.prog, e.r.i.nprog, ud, ap->p, Lire, Noter)) NonGere("opération de table inconnue, shader %08x", e.r.i.hash);
+        ap->tables = e.tables, ap->epoque = epoque, ap->base = ap->r.size();
+        memcpy(ap->ud, ud, 64);
+        if (ap->r.empty() || essai) return ap->p;
         // un descripteur calculé par le GPU : le processeur en a besoin, il attend
         bool descripteur = false;
-        const auto voir = [&](const Lecture& l) { for (auto& r : retouches) for (int i = 0; i < l.n; i++) { const u32 m = l.sorte ? l.ou[i] : l.ou[0] + i; descripteur |= (l.sorte == 0 || l.masque >> i & 1) && m >= r.mot && m < r.mot + r.n; } };
+        const auto voir = [&](const Lecture& l) { for (auto& r : ap->r) for (int i = 0; i < l.n; i++) { const u32 m = l.sorte ? l.ou[i] : l.ou[0] + i; descripteur |= (l.sorte == 0 || l.masque >> i & 1) && m >= r.mot && m < r.mot + r.n; } };
         for (u32 i = 0; i < e.r.i.ntampons; i++) if (!e.tampons[i].type) voir(e.tampons[i].v);
         for (u32 i = 0; i < e.r.i.nimages; i++) voir(e.images[i].v);
         for (u32 i = 0; i < e.r.i.nsamplers; i++) voir(e.samplers[i].v);
-        if (!descripteur) return true;
+        if (!descripteur) return ap->p;
         NonGere("descripteur calculé par le GPU : attente");
         AttendreFin();
     }
 }
 
 struct Adresse { u64 a; u32 n, pas; };
-static Adresse Adresser(const Tampon& q, u64 code) {
+static Adresse Adresser(const Tampon& q, u64 code, bool surface = false) { // surface : l'adresse d'une cible du GPU, que le processeur n'a jamais fait placer
     u32 v[4];
-    if (!lecture(&q.v, plat, v)) return {};
+    if (!lecture(&q.v, ap->p, v)) return {};
     u64 ad = v[0] | (u64)(v[1] & 0xFF) << 32;
     u32 nr = v[2], pas = v[1] >> 16 & 0x3FFF;
     if (q.v.post == 1) pas |= q.masque_dw1 >> 16 & 0x3FFF;
     else if (q.v.post == 2) ad += code, pas |= q.masque_dw1 >> 16 & 0x3FFF;
     else if (q.v.post == 3) pas = 0, nr <<= q.decalage_dw2;
     u64 n = pas ? (u64)pas * nr : nr;
-    if (!ad || !n || !Cpu(ad)) return {};
+    if (!ad || !n || (!Cpu(ad) && !surface && !q.ecrit)) return {};       // une lecture hors de la mémoire placée rend zéro
     if (n > 64 << 20) n = 64 << 20;
     return {ad, (u32)n, pas};
 }
@@ -91,8 +119,8 @@ static void Constantes(const Emplacement& p, const Adresse& a) {
     const u32 k = std::min<u32>(p.mots, a.n / 4);
     if (k) Noter(p.debut, a.a, k);
     const u32* s = k ? Lire(a.a, k * 4) : nullptr;
-    if (s) memcpy(plat + p.debut, s, k * 4);
-    memset(plat + p.debut + (s ? k : 0), 0, (p.mots - (s ? k : 0)) * 4);
+    if (s) memcpy(ap->p + p.debut, s, k * 4);
+    memset(ap->p + p.debut + (s ? k : 0), 0, (p.mots - (s ? k : 0)) * 4);
 }
 
 // ---------------------------------------------------------------- liaisons
@@ -109,7 +137,8 @@ static std::vector<Surface*> images_ecrites;
 
 static void LuParGpu(u64 a, u32 n) { Exiger(a, n); Propre(a, n); if (EcritPar(a, n) > seq_barriere) attendre = true; }
 static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkStage st) {
-    Aplatir(e, ud, plat, code);
+    Poste poste(P_LIAISONS);
+    Aplatir(e, ud, st == DkStage_Vertex ? 0 : st == DkStage_Fragment ? 1 : 2);
     const EtageInfo& ei = e.r.i;
     struct { float o[4]; u32 dec[12]; u32 taille[56]; float point; u32 objet, vide[2]; } pousse;
     alignas(16) u32 bases[BASES_MOTS] = {};
@@ -130,7 +159,7 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
         Adresse& a = ad[i] = Adresser(q, code);
         const u8 sorte = e.places[i].sorte;
         if (sorte == PLACE_PLAT) { Constantes(e.places[i], a); continue; }
-        if (!a.n) continue;
+        if (!a.n) { Trace("VIDE tampon %u sorte %u unite %u de %08x", i, sorte, q.unite, ei.hash); continue; }
         if (!(ga[i] = Gpu(a.a, a.n, q.ecrit))) { NonGere("tampon hors de la mémoire du jeu, vers 0x%lx", a.a & ~0x1FFFFFull); a.n = 0; continue; }
         if (q.ecrit) { Exiger(a.a, a.n); ecrits.push_back({a.a, a.n}); if (EcritPar(a.a, a.n) > seq_barriere) attendre = true; Propre(a.a, a.n); }
         else LuParGpu(a.a, a.n);
@@ -157,7 +186,7 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
                 if (i < 15) x = {ga[i] & ~15ull, (a.n + (u32)(ga[i] & 15) + 15) & ~15u}, bases[i] = (ga[i] & 15) >> 2;
                 else bases[i] = (u32)((ga[i] - base) >> 2);
             }
-        } else if (q.type == 2) { NonGere("pointeurs suivis par le shader %08x", ei.hash); x = {rebut.gpu, 0x20000}; }
+        } else if (q.type == 2) x = {rebut.gpu, 0x20000};      // déclaré par gcn-recompiler, aucun shader traduit ne le lit
         else if (q.type == 3) x = {rebut.gpu, 256};
         else if (q.type == 4) x = {gpu_gds, 0x10000}, pousse.taille[q.unite] = 0x10000;
         else if (q.type == 5) NonGere("mémoire partagée dans un tampon");
@@ -172,8 +201,9 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
         u32 ti[8] = {}, sa[4] = {};
         float k = 1;
         bool att = false;
-        lecture(&e.images[q.image].v, plat, ti);
+        lecture(&e.images[q.image].v, ap->p, ti);
         const u32 v = (u32)VueLue(ti, q, &k, &att);
+        if (v == 1) Trace("VIDE unité %u type %u image %d de %08x T# %08x %08x %08x %08x", i, q.type, q.image, ei.hash, ti[0], ti[1], ti[2], ti[3]);
         Lie("unité %u : type %u, descripteur %u, T# %08x %08x %08x %08x %08x %08x", i, q.type, v, ti[0], ti[1], ti[2], ti[3], ti[4], ti[5]);
         if (att) { // une cible du dessin en cours se relit sans attendre, sauf si elle vient d'être liée
             const u64 a = AdresseImage(ti);
@@ -181,7 +211,7 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
             if (cibles_neuves || std::find(liees.begin(), liees.end(), s) == liees.end()) attendre = true;
         }
         u32 s = 0;
-        if (q.sampler >= 0) lecture(&e.samplers[q.sampler].v, plat, sa), s = SamplerDe(sa, q.compare);
+        if (q.sampler >= 0) lecture(&e.samplers[q.sampler].v, ap->p, sa), s = SamplerDe(sa, q.compare);
         h[i] = dkMakeTextureHandle(v, s);
         for (u32 j = 0; j < e.r.nechelles; j++) if (e.r.echelles[j] == i) bases[BASES_ECHELLES + 1 + j] = U(k);
     }
@@ -189,7 +219,7 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
     for (u32 i = 0; i < ei.nstockage; i++) {
         u32 ti[8] = {};
         Surface* s = nullptr;
-        lecture(&e.images[e.stockage[i]].v, plat, ti);
+        lecture(&e.images[e.stockage[i]].v, ap->p, ti);
         hi[i] = dkMakeImageHandle((u32)VueEcrite(ti, &s));
         Lie("image écrite %u : T# %08x %08x %08x %08x", i, ti[0], ti[1], ti[2], ti[3]);
         if (s) { if (s->seq > seq_barriere) attendre = true; images_ecrites.push_back(s); }
@@ -197,17 +227,17 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
     memcpy(t.cpu, &pousse, sizeof pousse);
     if (ei.plans) memcpy(t.cpu + 512, &regs[0xA16F], 96);
     if (e.r.s.drapeaux & 1) memcpy(t.cpu + 768, bases, sizeof bases);
-    memcpy(t.cpu + 1024, plat, e.r.s.plat_mots * 4);
-    for (auto& r : retouches) {
+    memcpy(t.cpu + 1024, ap->p, e.r.s.plat_mots * 4);
+    for (auto& r : ap->r) {
         if (const DkGpuAddr g = Gpu(r.a, r.n * 4)) CopierDansTrou(g, t.gpu + 1024 + r.mot * 4, r.n * 4, r.seq), mes.copies_tables++;
     }
-    retouches.clear();
+    ap->r.clear();
     ub[0] = {t.gpu, 512}, ub[1] = {t.gpu + 1024, np}, ub[2] = {t.gpu + 512, 256}, ub[3] = {t.gpu + 768, 256};
     if (pas_a_pas) {
         for (u32 i = 0; i < nu; i++) Lie("bloc de constantes %u : 0x%lx, %u", i, (u64)ub[i].addr, ub[i].size);
         for (u32 i = 0; i < ns; i++) Lie("bloc de données %u : 0x%lx, %u", i, (u64)sb[i].addr, sb[i].size);
         std::string l = "données aplaties :";
-        for (u32 i = 0; i < std::min(e.r.s.plat_mots, 96u); i++) { char b[12]; snprintf(b, sizeof b, " %08x", plat[i]); l += b; if (i % 16 == 15) { Lie("%s", l.c_str()); l = "   "; } }
+        for (u32 i = 0; i < std::min(e.r.s.plat_mots, 96u); i++) { char b[12]; snprintf(b, sizeof b, " %08x", ap->p[i]); l += b; if (i % 16 == 15) { Lie("%s", l.c_str()); l = "   "; } }
         if (l.size() > 3) Lie("%s", l.c_str());
     }
     dkCmdBufBindUniformBuffers(cmd, st, 0, ub, nu);
@@ -218,15 +248,23 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
 }
 
 // ---------------------------------------------------------------- effacements rapides
-struct Meta { u64 a; u64 n; u32 seq; };
-static std::vector<Meta> metas;
+struct Meta { u64 n; u32 seq; };
+static std::map<u64, Meta> metas;                                   // dernière écriture, par adresse de début
+static std::vector<u64> metas_lus;                                  // CMASK et HTILE des cibles déjà vues, triés
+static u32 compte_metas, compte_utiles;                             // utiles : qui touchent l'un d'eux
 void EcritureMeta(u64 a, u64 n) {
-    static u32 compte;
-    for (auto& m : metas) if (m.a == a) { m.n = n, m.seq = ++compte; return; }
-    if (metas.size() == 256) metas.erase(metas.begin());
-    metas.push_back({a, n, ++compte});
+    if (metas.size() > 4096) metas.clear();
+    metas[a] = {n, ++compte_metas};
+    const auto it = std::lower_bound(metas_lus.begin(), metas_lus.end(), a);
+    if (it != metas_lus.end() && *it < a + n) compte_utiles++;
 }
-static u32 MetaDe(u64 a) { u32 s = 0; for (auto& m : metas) if (a >= m.a && a < m.a + m.n) s = std::max(s, m.seq); return s; }
+static u32 MetaDe(u64 a) {
+    if (const auto l = std::lower_bound(metas_lus.begin(), metas_lus.end(), a); l == metas_lus.end() || *l != a) metas_lus.insert(l, a);
+    u32 s = 0;
+    auto it = metas.upper_bound(a);
+    for (int i = 0; i < 8 && it != metas.begin(); i++) { --it; if (a < it->first + it->second.n) s = std::max(s, it->second.seq); }
+    return s;
+}
 static float Demi(u32 h) { const u32 e = h >> 10 & 31, m = h & 1023; const float v = !e ? ldexpf(m, -24) : e == 31 ? 65504.f : ldexpf(m | 1024, (int)e - 25); return h >> 15 & 1 ? -v : v; }
 
 // ---------------------------------------------------------------- état
@@ -247,10 +285,20 @@ static DkStencilOp OpStencil(u32 f) {
     return DkStencilOp_Keep;
 }
 static std::vector<u64> mortes;                                     // surfaces d'un effet coupé
-static std::unordered_map<u64, Surface*> alias_ecran;               // tampon d'écran -> surface composée, quand la fin d'image est la nôtre
+static std::unordered_map<u64, u64> alias_ecran;                    // tampon d'écran -> adresse de la surface composée, quand la fin d'image est la nôtre
 static u64 sortie_flou;                                             // surface que le flou de profondeur écrit : coupé, la conversion des couleurs y dessine
 
 static bool Etat(const u32* R, const Compile* ps, const u32 cbd[8], u32 dbd, bool* peut_tot) {
+    static struct { u32 contexte, metas, role, generation; bool tot, bon; } vu;
+    extern u32 generation_surfaces;
+    const u32 role = ps ? ps->role : 0;
+    if (vu.bon && vu.contexte == contexte && vu.metas == compte_utiles && vu.role == role && vu.generation == generation_surfaces && lie.cle_cible[0] != ~0u && lie.vue[0] != ~0u && lie.melange[0] != ~0u) {
+        cibles_neuves = false, *peut_tot = vu.tot;
+        mes.etats_evites++;
+        return true;
+    }
+    vu.bon = false;
+    Poste poste(P_ETAT);
     const u32 mode = R[0xA202] >> 4 & 7, dc = R[0xA200], masque = mode ? R[0xA08E] & R[0xA08F] : 0;
     if (mode > 1) return false;                                      // élimination d'effacement rapide, résolution : sans objet ici
     Surface *sc[8] = {}, *sz = nullptr;
@@ -320,6 +368,7 @@ static bool Etat(const u32* R, const Compile* ps, const u32 cbd[8], u32 dbd, boo
         const u32 k = std::min(dt.base_slice, 7u), m = dt.htile_enable ? MetaDe(dt.htile_address + dt.base_slice * ps4gnm::DepthHtileSliceBytes(dt, false)) : 0;
         const bool rapide = m > sz->meta[k], ez = rapide || (dt.depth_clear_enable && (dc >> 1 & 3) == 3), es = dt.stencil_clear_enable;
         if (rapide) sz->meta[k] = m;
+        if (ez || es) Trace("EFFACE z 0x%lx couche %u : rapide %d (meta %u) z %d valeur %f stencil %d, contrôle %08x", sz->adresse, k, rapide, m, ez, dt.depth_clear, es, R[0xA000]);
         if (ez || es) { tout(); dkCmdBufClearDepthStencil(cmd, ez, dt.depth_clear, es ? 0xFF : 0, dt.stencil_clear); }
     }
     u32 km[16] = {masque, nc, R[0xA105], R[0xA106], R[0xA107], R[0xA108]};
@@ -346,11 +395,11 @@ static bool Etat(const u32* R, const Compile* ps, const u32 cbd[8], u32 dbd, boo
     }
     const bool ecrit = test_z && (dc >> 2 & 1) && !(R[0xA000] & 1);
     *peut_tot = !ecrit && !stt;
-    const u32 kp[8] = {dc, R[0xA000] & 3, R[0xA10B], R[0xA10C], R[0xA10D], (u32)test_z | stt << 1, 0, 0};
+    const u32 kp[8] = {dc, R[0xA000] & 3, R[0xA10B], R[0xA10C], R[0xA10D], (u32)test_z | stt << 1, (u32)reglages[R_EGALITE].valeur, 0};
     if (Change(lie.prof, kp)) {
         DkDepthStencilState ds;
         dkDepthStencilStateDefaults(&ds);
-        ds.depthTestEnable = test_z, ds.depthWriteEnable = ecrit, ds.depthCompareOp = test_z ? (DkCompareOp)(1 + (dc >> 4 & 7)) : DkCompareOp_Always, ds.stencilTestEnable = stt;
+        ds.depthTestEnable = test_z, ds.depthWriteEnable = ecrit, ds.depthCompareOp = !test_z ? DkCompareOp_Always : reglages[R_EGALITE].valeur && (dc >> 4 & 7) == 2 ? DkCompareOp_Lequal : (DkCompareOp)(1 + (dc >> 4 & 7)), ds.stencilTestEnable = stt;
         if (stt) {
             const u32 s = R[0xA10B], a = R[0xA10C], b = dc >> 7 & 1 ? R[0xA10D] : a, d2 = dc >> 7 & 1 ? s >> 12 : s, fb = dc >> 7 & 1 ? dc >> 20 & 7 : dc >> 8 & 7;
             ds.stencilFrontFailOp = OpStencil(s & 15), ds.stencilFrontPassOp = OpStencil(s >> 4 & 15), ds.stencilFrontDepthFailOp = OpStencil(s >> 8 & 15), ds.stencilFrontCompareOp = (DkCompareOp)(1 + (dc >> 8 & 7));
@@ -391,6 +440,7 @@ static bool Etat(const u32* R, const Compile* ps, const u32 cbd[8], u32 dbd, boo
         const DkScissor s{(u32)x0, (u32)y0, (u32)std::max(0, x1 - x0), (u32)std::max(0, y1 - y0)};
         dkCmdBufSetScissors(cmd, 0, &s, 1);
     }
+    vu = {contexte, compte_utiles, role, generation_surfaces, *peut_tot, true};
     return true;
 }
 static void Ecrites(const u32* R) { // les cibles liées portent un numéro d'écriture plus récent que la dernière barrière
@@ -494,6 +544,14 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
         lie.vs = vs, lie.ps = ps, lie.tot = tot;
         if (!vs->r.i.nattributs && !vs->r.s.nchamps) dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     }
+#ifdef TRACE
+    static u64* compte;
+    static std::vector<std::tuple<u32, u32, u64>> noms_comptes;
+    static DkGpuAddr gpu_compte;
+    const bool compter = muet & 128 && mes.images == 1 && mes.dessins < 4000;
+    if (compter && !compte) Allouer(U_DIVERS, 0x20000, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, (u8**)&compte, &gpu_compte);
+    if (compter) dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, gpu_compte + mes.dessins * 32);
+#endif
     const DkPrimitive p = prim == 19 ? DkPrimitive_Quads : prim == 6 ? DkPrimitive_TriangleStrip : DkPrimitive_Triangles;
     if (op == 0x2D) { if (attendre) Barriere(); if (!Muet(8, mes.dessins)) dkCmdBufDraw(cmd, p, w[0], instances, 0, 0); }
     else {
@@ -507,6 +565,14 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
         dkCmdBufBindIdxBuffer(cmd, t == 4 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16, g);
         if (!Muet(8, mes.dessins)) dkCmdBufDrawIndexed(cmd, p, n, instances, 0, R[0xA102], 0);
     }
+#ifdef TRACE
+    if (compter) {
+        dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, gpu_compte + mes.dessins * 32 + 16);
+        noms_comptes.push_back({vs->r.i.hash, ps ? ps->r.i.hash : 0, op == 0x2D ? 0 : base_index + (op == 0x35 ? (u64)w[1] * 2 : 0)});
+    }
+    static u32 suivant;
+    if (compte && mes.images == 3) while (suivant < noms_comptes.size()) { auto& [a, b, c] = noms_comptes[suivant]; Trace("PIXELS dessin %u vs %08x ps %08x : %lu, indices 0x%lx", suivant, a, b, compte[suivant * 4 + 2] - compte[suivant * 4], c); suivant++; }
+#endif
     Ecrites(R);
     for (auto& e : ecrits) MarquerGpu(e.a, e.n, ++seq_ecriture);
     for (Surface* s : images_ecrites) s->seq = ++seq_ecriture;
@@ -516,11 +582,13 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
 // ---------------------------------------------------------------- calculs
 static bool Remettre(const Compile& c, const u32* sh, u64 code, u32 x) {
     const Compile& e = *c.lot;
-    auto t = std::make_unique<Travail_>();
-    Aplatir(e, sh + 0x40, plat, code);
-    if (!retouches.empty()) return false;                             // une constante vient du GPU : calcul ordinaire
+    Poste poste(P_SOMMETS);
+    static Travail_ neuf;
+    Travail_* t = &neuf;
+    Aplatir(e, sh + 0x40, 2);
+    if (!ap->r.empty()) return false;                             // une constante vient du GPU : calcul ordinaire
     memset(t->t, 0, sizeof t->t);
-    memset(t->gpu, 0, sizeof t->gpu);
+    memset(t->gpu, 0, sizeof t->gpu), memset(t->lu, 0, sizeof t->lu);
     t->e = c.lot.get(), t->nos = 0, t->elements = 0, t->image = (u32)mes.images, t->lance = false, t->sortie = 0, t->octets = 0;
     for (u32 i = 0; i < e.r.i.ntampons; i++) {
         const Tampon& q = e.tampons[i];
@@ -531,26 +599,24 @@ static bool Remettre(const Compile& c, const u32* sh, u64 code, u32 x) {
         const u8 sorte = e.places[i].sorte;
         if (a.n && !q.ecrit && EcritPar(a.a, a.n) > seq_fini) return false; // une entrée vient du GPU
         if (sorte == PLACE_PLAT) { Constantes(e.places[i], a); continue; }
-        if (sorte == PLACE_ALIGNE) {
-            if (t->nos == 2) return false;
-            t->os_de[t->nos] = i;
-            const u32* s = Lire(a.a, a.n);
-            if (!s) return false;
-            t->os[t->nos++].assign((const u8*)s, (const u8*)s + a.n);
+        if (sorte == PLACE_ALIGNE) {                                  // recopié au lancement : quatre sur cinq ne se lancent jamais
+            if (t->nos == 2 || !Contigu(a.a, a.n)) return false;
+            t->os_de[t->nos] = i, t->os_a[t->nos] = a.a, t->os_n[t->nos++] = a.n;
             continue;
         }
         if (!a.n || (a.a & 15) || !(t->gpu[i] = Gpu(a.a, a.n, q.ecrit))) return false;
         if (q.ecrit) { if (t->octets) return false; t->sortie = a.a & 0xFFFFFFFFFFull, t->octets = a.n; }
-        else Propre(a.a, a.n);
+        else t->lu[i] = a.a;
     }
     if (!t->octets) return false;
     t->elements = std::min(t->elements, x * 1024);
-    memcpy(t->t + 24, plat, e.r.s.plat_mots * 4);
-    // ce que ce calcul recouvre n'a plus à être fait
-    for (auto it = remis.upper_bound(t->sortie + t->octets - 1); it != remis.begin();) { --it; if (it->second->sortie + it->second->octets <= t->sortie) break; if (it->second->lance) Differer([p = std::shared_ptr<Travail_>(std::move(it->second))] {}); it = remis.erase(it); }
-    const u64 s = t->sortie;
-    remis[s] = std::move(t);
+    memcpy(t->t + 24, ap->p, e.r.s.plat_mots * 4);
     mes.sommets_remis++;
+    // ce que ce calcul recouvre n'a plus à être fait ; d'une image à l'autre il revient souvent à la même place
+    if (auto it = remis.find(t->sortie); it != remis.end() && (!it->second->lance || it->second->envoi != numero_envoi) && it->second->octets == t->octets) { *it->second = *t; return true; }
+    for (auto it = remis.upper_bound(t->sortie + t->octets - 1); it != remis.begin();) { --it; if (it->second->sortie + it->second->octets <= t->sortie) break; if (it->second->lance) Differer([p = std::shared_ptr<Travail_>(std::move(it->second))] {}); it = remis.erase(it); }
+    remis[t->sortie] = std::make_unique<Travail_>(*t);
+    epoque++;
     return true;
 }
 void ExecuterLot(const std::vector<Travail_*>& l) {
@@ -575,7 +641,7 @@ void ExecuterLot(const std::vector<Travail_*>& l) {
         for (size_t j = i; j < f; j++) {
             Travail_& q = *r[j];
             for (u32 k = 0; k < 12; k++) if (q.gpu[k]) q.t[k] = (u32)((q.gpu[k] - base) >> 2);
-            for (u32 k = 0; k < q.nos; k++) { const Tranche o = Prendre((u32)q.os[k].size() + 16); memcpy(o.cpu, q.os[k].data(), q.os[k].size()); q.t[q.os_de[k]] = o.at / 4; }
+            for (u32 k = 0; k < q.nos; k++) { const Tranche o = Prendre(q.os_n[k] + 16); for (u64 p = q.os_a[k] & ~4095ull; p < q.os_a[k] + q.os_n[k]; p += 4096) Page(p); memcpy(o.cpu, Cpu(q.os_a[k]), q.os_n[k]); q.t[q.os_de[k]] = o.at / 4; }
             memcpy(t + (j - i) * 96, q.t, 96 * 4);
             Lie("sommets remis : shader %08x, sortie 0x%lx, %u octets, %u éléments", e.r.i.hash, q.sortie, q.octets, q.elements);
             for (u32 k = 0; k < 12; k++) if (q.t[k] || q.t[12 + k]) Lie("   tampon %u : début %u, taille %u%s", k, q.t[k], q.t[12 + k], q.gpu[k] ? "" : ", recopié ou absent");
@@ -605,10 +671,10 @@ void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
     etat_lie.clear();
     const u64 code = ((u64)sh[0x0C] | (u64)(sh[0x0D] & 0xFF) << 32) << 8;
     const auto image = [&](int k, bool ecrite) -> Surface* { // surface d'une image du shader, sans rien lier
-        Aplatir(*e, sh + 0x40, plat, code);
+        Aplatir(*e, sh + 0x40, 2);
         u32 t[8] = {};
         const int16_t n = ecrite ? e->stockage[k] : e->unites[k].image;
-        lecture(&e->images[n].v, plat, t);
+        lecture(&e->images[n].v, ap->p, t);
         if (!ecrite) return SurfaceA(AdresseImage(t));
         Surface* s = nullptr;
         VueEcrite(t, &s);
@@ -621,19 +687,20 @@ void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
     case ROLE_AO_FLOU: if (!ao) return; break;
     case ROLE_CAPSULES: if (!ao) return; break;
     case ROLE_PREPARE: if (!effets) return; break;
-    case ROLE_FLOU: if (!effets) { u32 t[8] = {}; Aplatir(*e, sh + 0x40, plat, code); lecture(&e->images[e->stockage[0]].v, plat, t); sortie_flou = AdresseImage(t); return; } break;
+    case ROLE_FLOU: if (!effets) { u32 t[8] = {}; Aplatir(*e, sh + 0x40, 2); lecture(&e->images[e->stockage[0]].v, ap->p, t); sortie_flou = AdresseImage(t); return; } break;
     case ROLE_BLOOM: if (!effets) return; break;
     case ROLE_MOUVEMENT: if (!effets) { for (u32 i = 0; i < e->r.i.nstockage; i++) Vider(image(i, true), 0, 1); return; } break;
-    case ROLE_ECRAN: if (reglages[R_AGRANDIR].valeur >= 0) { Surface *s = image(0, false); Aplatir(*e, sh + 0x40, plat, code); u32 t[8] = {}; lecture(&e->images[e->stockage[0]].v, plat, t); if (s && s->seq) { alias_ecran[AdresseImage(t)] = s; return; } } break;
+    case ROLE_ECRAN: if (reglages[R_AGRANDIR].valeur >= 0) { Surface *s = image(0, false); Aplatir(*e, sh + 0x40, 2); u32 t[8] = {}; lecture(&e->images[e->stockage[0]].v, ap->p, t); if (s && s->seq) { alias_ecran[AdresseImage(t)] = s->adresse; return; } } break;
     case ROLE_COPIE: {
-        Aplatir(*e, sh + 0x40, plat, code);
+        Aplatir(*e, sh + 0x40, 2);
         Adresse de{}, vers{};
-        for (u32 i = 0; i < e->r.i.ntampons; i++) if (!e->tampons[i].type) (e->tampons[i].ecrit ? vers : de) = Adresser(e->tampons[i], code);
-        static Surface* derniere;
+        for (u32 i = 0; i < e->r.i.ntampons; i++) if (!e->tampons[i].type) (e->tampons[i].ecrit ? vers : de) = Adresser(e->tampons[i], code, true);
+        static u64 derniere;                                         // adresse : la surface peut être refaite entre-temps
+        Trace("COPIE 0x%lx vers 0x%lx, %u octets, surface %p stencil %d seq %u", de.a, vers.a, de.n, de.a ? SurfaceA(de.a) : nullptr, de.a && SurfaceA(de.a) && SurfaceA(de.a)->stencil == de.a, de.a && SurfaceA(de.a) ? SurfaceA(de.a)->seq : 0);
         if (Surface* s = de.a ? SurfaceA(de.a) : nullptr) {
-            if (s->stencil == de.a) { if (derniere) NoterStencil(derniere, vers.a); return; } // la copie de la profondeur a pris le stencil avec elle
+            if (s->stencil == de.a) { if (Surface* d = derniere ? SurfaceA(derniere) : nullptr) NoterStencil(d, vers.a); return; } // la copie de la profondeur a pris le stencil avec elle
             Surface* d = SurfacePour(vers.a, s->l, s->h, 1, s->format, s->profondeur, false);
-            if (d && s->seq) CopieDeSurface(s, d), derniere = d;
+            if (d && s->seq) { CopieDeSurface(s, d), derniere = d->adresse; for (u32& m : d->meta) m = compte_metas; } // un effacement d'avant la copie est périmé
             return;
         }
         break;
@@ -641,7 +708,7 @@ void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
     default: break;
     }
     // Un lot écrit par une fenêtre sur toute la mémoire du jeu : Ryujinx la recopierait entière par-dessus ce que le processeur vient d'écrire.
-    if (e->lot && y == 1 && z == 1 && (!emulateur || Muet(1, 0)) && Remettre(*e, sh, code, x)) return;
+    if (e->lot && y == 1 && z == 1 && !reglages[R_DIRECTS].valeur && (!emulateur || Muet(1, 0)) && Remettre(*e, sh, code, x)) return;
     attendre = false;
     ecrits.clear(), images_ecrites.clear();
     liees.clear();
@@ -656,7 +723,7 @@ void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
     if (!Muet(2, mes.calculs)) dkCmdBufDispatchCompute(cmd, x, y, z);
     Trace("lance %u : %ux%ux%u", mes.calculs, x, y, z);
     ++seq_ecriture;
-    for (auto& w : ecrits) { MarquerGpu(w.a, w.n, seq_ecriture); if (!e->r.i.nstockage) EcritureMeta(w.a, w.n); }
+    for (auto& w : ecrits) { MarquerGpu(w.a, w.n, seq_ecriture); if (!e->r.i.nstockage && e->role != ROLE_COPIE) EcritureMeta(w.a, w.n); } // un CMASK ou un HTILE recopié n'est pas un effacement
     for (Surface* i : images_ecrites) i->seq = seq_ecriture;
     mes.calculs++;
 }
@@ -714,7 +781,7 @@ void Presenter(u64 adresse) {
     dkImageViewDefaults(&v, &ecrans[k]);
     Surface* s = nullptr;
     bool compose = false;
-    if (auto it = alias_ecran.find(adresse); it != alias_ecran.end()) s = it->second, compose = true;
+    if (auto it = alias_ecran.find(adresse); it != alias_ecran.end()) s = SurfaceA(it->second), compose = true;
     if (!s || !s->seq) s = SurfaceA(adresse), compose = false;
     if (s && s->seq) {
         if (compose && reglages[R_LISSER].valeur) {

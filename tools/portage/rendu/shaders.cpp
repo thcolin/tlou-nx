@@ -82,6 +82,8 @@ static std::unique_ptr<Compile> LireEtage(const u8* p, u32 n) {
     e.unites = (const Unite*)p, p += i.nunites * sizeof(Unite);
     e.stockage = (const int16_t*)p, p += (i.nstockage + (i.nstockage & 1)) * 2;
     e.a_tot = false, e.objet = nullptr, e.role = ROLE_AUCUN;
+    e.tables = 0xCBF29CE484222325ull ^ i.plat;
+    for (u32 k = 0; k < i.nprog; k++) e.tables = (e.tables ^ e.prog[k]) * 0x100000001B3ull;
     if (p + i.dksh > fin || !ChargerCode(&e.shader, p, i.dksh, false)) return nullptr;
     u32 po;
     memcpy(&po, p + 16, 4);
@@ -187,10 +189,7 @@ static void Recevoir() {
 
 // ---------------------------------------------------------------- choix
 static inline void Hacher(u64& h, u64 v) { h = (h ^ v) * 0xD6E8FEB86659FD93ull, h ^= h >> 32; }
-static u64 CleSpec(const Compile& e, const u32* ud, const u32* plat, const gcn_runtime_info& rt) {
-    u64 h = 0x9E3779B97F4A7C15ull;
-    const u64* r = (const u64*)&rt;
-    for (size_t i = 0; i < sizeof rt / 8; i++) if (r[i]) Hacher(h, r[i] + i);
+static u64 CleSpec(const Compile& e, const u32* ud, const u32* plat, u64 h) {
     u32 v[8];
     for (u32 i = 0; i < e.r.i.ntampons; i++) if (e.tampons[i].type == 0) { lecture(&e.tampons[i].v, plat, v); Hacher(h, (u64)(v[1] >> 16) << 34 | (u64)(v[0] & 3) << 32 | v[3] | (u64)(!v[0] && !(v[1] & 0xFFFF)) << 63); }
     for (u32 i = 0; i < e.r.i.nimages; i++) { memset(v, 0, sizeof v); lecture(&e.images[i].v, plat, v); Hacher(h, (u64)(v[1] >> 20) << 32 | v[3]); Hacher(h, (u64)v[5] << 1 | !!(v[0] | (v[1] & 0xFF))); }
@@ -204,6 +203,7 @@ static u64 CleSpec(const Compile& e, const u32* ud, const u32* plat, const gcn_r
     return h;
 }
 Compile* EtagePour(const u32* regs, int stade) {
+    Poste poste(P_SHADERS);
     static u32 image;
     if (image != (u32)mes.images) image = (u32)mes.images, Recevoir();
     const gcn_hw_stage hw = stade == 0 ? GCN_HW_VS : stade == 1 ? GCN_HW_PS : GCN_HW_CS;
@@ -219,28 +219,33 @@ Compile* EtagePour(const u32* regs, int stade) {
         a.pied = nullptr;
         if (!gcn_find_binary_info(LireJeu, nullptr, code, &n, &h)) { NonGere("programme sans pied de page"); return nullptr; }
         a.hachage = h, a.prog = &progs[h << 3 | stade];
-        // OrbShdr : le hachage est 16 octets après la signature, elle-même à 2 * (code[1] + 1) mots du début
-        u32 c[2];
-        LireJeu(nullptr, code, c, 8);
-        if (c[0] == 0xBEEB03FF) if (const u8* p = Cpu(code + ((u64)c[1] + 1) * 8); p && !memcmp(p, "OrbShdr", 7) && !memcmp(p + 16, &h, 4)) a.pied = p + 16;
+        // la signature OrbShdr suit le code, le hachage est 16 octets après elle : ces 4 octets suffisent ensuite à reconnaître le programme
+        for (u32 k = 0; k < 0x10000 && !a.pied; k += 4) if (const u8* q = Cpu(code + k); !q) break; else if (*(const u32*)q == 0x5362724F && Contigu(code + k, 24) && !memcmp(q, "OrbShdr", 7) && !memcmp(q + 16, &h, 4)) a.pied = q + 16;
     }
     Prog& p = *a.prog;
-    gcn_runtime_info rt;
+    static struct { u32 contexte, sh[24]; u64 code; gcn_runtime_info rt; u64 empreinte; } gardee[3];
+    auto& g = gardee[stade];
+    gcn_runtime_info& rt = g.rt;
+    const u32 debut = stade == 0 ? 0x2C40 : stade == 1 ? 0x2C00 : 0x2E00, nsh = stade == 2 ? 24 : 12;  // sans les données du programme
+    if (g.code != code || (stade != 2 && g.contexte != contexte) || memcmp(g.sh, regs + debut, nsh * 4)) {
+    memcpy(g.sh, regs + debut, nsh * 4), g.code = code, g.contexte = contexte;
     memset(&rt, 0, sizeof rt);
     const gcn_sw_stage sw = stade == 0 ? GCN_SW_VERTEX : stade == 1 ? GCN_SW_FRAGMENT : GCN_SW_COMPUTE;
     gcn_runtime_info_from_regs(regs, 0xD000, hw, sw, &profil, &rt);
     rt.vs_sw.tess_emulated_primitive = false;
     if (stade == 1) rt.fs.num_samples = 1;
+    g.empreinte = 0x9E3779B97F4A7C15ull;
+    const u64* r = (const u64*)&rt;
+    const u64 bc = rt.ta_bc_base;
+    rt.ta_bc_base = 0;
+    for (size_t i = 0; i < sizeof rt / 8; i++) if (r[i]) Hacher(g.empreinte, r[i] + i);
+    rt.ta_bc_base = bc;
+    }
     Compile* base = nullptr;
     for (auto& q : p.l) if (Lire(q, code)) { base = q.c.get(); break; }
     u64 cle = 0;
     if (base) {
-        static u32 plat[16384];
-        const u64 bc = rt.ta_bc_base;
-        rt.ta_bc_base = 0;
-        Aplatir(*base, ud, plat, code);
-        cle = CleSpec(*base, ud, plat, rt);
-        rt.ta_bc_base = bc;
+        cle = CleSpec(*base, ud, Aplatir(*base, ud, stade), g.empreinte);
         if (auto m = p.memo.find(cle); m != p.memo.end()) return m->second;
         for (auto& q : p.l) if (Lire(q, code) && q.c->objet && gcn_shader_is_compatible((gcn_shader*)q.c->objet, ud, &rt, LireJeu, nullptr)) return p.memo[cle] = q.c.get();
     } else if (auto m = p.memo.find(cle); m != p.memo.end()) return m->second;

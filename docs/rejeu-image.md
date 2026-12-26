@@ -32,3 +32,19 @@ Temps par groupe de passes, avec attente entre les groupes, 111 ms au total.
 ## Défaut visible
 
 Par moments, les mèches d'Ellie s'étirent vers la gauche. Le reste de l'image ne change pas. Cause à trouver : le programme rejoue la même image en boucle, et les cheveux sont un calcul qui repart de son résultat précédent.
+
+## Variantes du 2026-12-26, GPU à 460 MHz
+
+La console était en portable sur batterie : `sys-clk` 2 y limite le GPU de la V1 à 460 MHz, même si sa configuration demande 768. Branchée en USB, la limite est 768. Temps en ms par image.
+
+| Variante | Université, GPU | Boston, GPU | Processeur |
+|---|---|---|---|
+| Premier essai | 157 | 135 | 63 et 52 |
+| Shaders corrigés, image intacte | 109 | 96 | 9 et 8 |
+| Tous les leviers, 960x540 | 60 | 62 | 9 et 7 |
+
+- À 768 MHz, tous les leviers donneraient environ 40 ms, d'après le rapport mesuré sur la première variante : 105 ms à 768, 157 à 460. À confirmer.
+- L'envoi au GPU est corrigé : l'anneau de commandes de deko3d était trop petit.
+- Les mèches d'Ellie sont corrigées : les tampons du tissu n'étaient pas marqués `coherent`. L'écart au calcul du Mac tombe à 0,006.
+- Dans la variante la plus légère, les sommets animés prennent encore 27 ms sur 62 à Boston, et 15 sur 60 à l'université. C'est le prochain gain à chercher.
+- Un tableau que le GPU calcule est relu par le processeur dans la même image, pour 93 étages de shaders à l'université et 166 à Boston. Le portage devra attendre ou recalculer ces valeurs.

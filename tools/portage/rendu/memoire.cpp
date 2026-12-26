@@ -70,11 +70,47 @@ bool Contigu(u64 a, u64 n) {
     for (u64 i = b + 1; i <= f; i++) if (Cpu(JEU + (i << BLOC)) != c + ((i - b) << BLOC)) return false;
     return true;
 }
+constexpr u32 PAGES = 32768, PAR_BLOC = 1u << (BLOC - 18), RANGS = 2047;
+static VueJeu vue_jeu;
+static u32* table_jeu;
+static u16 rang_de[NBLOCS];                                   // place du bloc dans la vue, 0 : absent ; le rang 0 n'est jamais relié et se lit à zéro
+static bool rang_pris[RANGS + 1];
+const VueJeu& VueDuJeu() {
+    VueJeu& v = vue_jeu;
+    static u32 vu;
+    if (!v.table) {
+        Allouer(U_DIVERS, PAGES * 4, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, (u8**)&table_jeu, &v.table);
+        if (emulateur) v.vue = gpu_jeu, v.taille = RESERVE << BLOC;
+        else if (R_FAILED(nvAddressSpaceAlloc(EspaceGpu(dev), true, 4ull << 30, &v.vue))) NonGere("4 Gio d'adresses refusés pour les pointeurs du jeu");
+        for (u32 i = 0; i < PAGES; i++) table_jeu[i] = emulateur ? (RESERVE - 1) << BLOC : 0;
+    }
+    if (!table_jeu || vu == vidage) return v;                               // le jeu ne place pas de bloc au milieu d'un envoi
+    vu = vidage;
+    for (u32 b = 0; b < PAGES / PAR_BLOC; b++) {
+        if (rang_de[b] || !Cpu(JEU + ((u64)b << BLOC)) || !Gpu(JEU + ((u64)b << BLOC), 1)) continue;
+        u32 o;
+        u32 r = 1;
+        if (emulateur) o = (placements[b].vers - 1) << BLOC;
+        else {
+            while (r <= RANGS && rang_pris[r]) r++;
+            if (r > RANGS || !v.vue || R_FAILED(nvAddressSpaceMapFixed(EspaceGpu(dev), nvMapGetHandle(&placements[b].carte), true, NvKind_Pitch, v.vue + ((u64)r << BLOC)))) { NonGere("bloc absent de la vue des pointeurs"); continue; }
+            rang_pris[r] = true, o = r << BLOC, v.taille = std::max(v.taille, (r + 1) << BLOC);
+        }
+        for (u32 k = 0; k < PAR_BLOC; k++) table_jeu[b * PAR_BLOC + k] = o + (k << 18);
+        rang_de[b] = (u16)r;
+    }
+    return v;
+}
 void Placer(u64 a, u64 n, u8* cpu) { epoque++; for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].cpu = cpu + (i << BLOC); if (emulateur) for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].vers = (u32)((cpu - reserve) >> BLOC) + i + 1, placements[NumBloc(a) + i].gpu = true; }
 void Retirer(u64 a, u64 n) {
     epoque++;
     for (u64 b = NumBloc(a), f = NumBloc(a + n - 1); b <= f && f < NBLOCS; b++) {
         Placement& p = placements[b];
+        if (rang_de[b]) {
+            for (u32 k = 0; k < PAR_BLOC; k++) table_jeu[b * PAR_BLOC + k] = 0;
+            if (!emulateur) nvAddressSpaceUnmap(EspaceGpu(dev), vue_jeu.vue + ((u64)rang_de[b] << BLOC)), rang_pris[rang_de[b]] = false;
+            rang_de[b] = 0;
+        }
         if (p.gpu && !emulateur) nvAddressSpaceUnmap(EspaceGpu(dev), AdresseBloc(b)), nvMapClose(&p.carte);
         p = {};
         free(pages[b]), pages[b] = nullptr;
@@ -107,6 +143,12 @@ void Propre(u64 a, u64 n) {
     if (!n || reglages[R_CACHE_CPU].valeur != 1) return;
     if (NumBloc(a) >= NBLOCS || NumBloc(a + n - 1) >= NBLOCS) return;
     a = (a & 0xFFFFFFFFFFull) - JEU;
+    { // presque toujours, tout est déjà vidé
+        u64 p = a >> 12;
+        const u64 f = (a + n - 1) >> 12;
+        while (p <= f && propres[p >> 9] && propres[p >> 9][p & 511] == vidage) p++;
+        if (p > f) return;
+    }
     Poste poste(P_CACHE);
     u64 debut = 0, fin = 0;                                  // pages 4 Kio à vider, d'un seul tenant
     const u64 t0 = armGetSystemTick();

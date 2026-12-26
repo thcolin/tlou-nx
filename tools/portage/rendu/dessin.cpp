@@ -1,11 +1,13 @@
 // Dessins et calculs du jeu : état, liaisons, sommets animés à la demande, effacements rapides, fin d'image.
 #include <map>
 #include <math.h>
+#include <mutex>
 #include <tuple>
 #include "interne.h"
 #include "ps4_gnm_resources.h"
 #include "../../rejeu-image/commun/srt.h"
 #include "shaders.h"
+extern std::mutex m_queue;
 void NoterStencil(Surface* s, u64 a);
 u32 FormatDeMetal(u32 mtl);
 
@@ -135,7 +137,16 @@ struct Ecrit { u64 a; u32 n; };
 static std::vector<Ecrit> ecrits;
 static std::vector<Surface*> images_ecrites;
 
-static void LuParGpu(u64 a, u32 n) { Exiger(a, n); Propre(a, n); if (EcritPar(a, n) > seq_barriere) attendre = true; }
+static void LuParGpu(u64 a, u32 n) { // trois passes relisent les mêmes tampons
+    static struct { u64 a; u32 n, epoque, vidage, seq; } memo[2048];
+    auto& m = memo[(a >> 4 ^ a >> 15 ^ n >> 2) & 2047];
+    if (m.a != a || m.n != n || m.epoque != epoque || m.vidage != vidage) {
+        Exiger(a, n);
+        Propre(a, n);
+        m = {a, n, epoque, vidage, EcritPar(a, n)};
+    }
+    if (m.seq > seq_barriere) attendre = true;
+}
 static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkStage st) {
     Poste poste(P_LIAISONS);
     Aplatir(e, ud, st == DkStage_Vertex ? 0 : st == DkStage_Fragment ? 1 : 2);
@@ -186,8 +197,14 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
                 if (i < 15) x = {ga[i] & ~15ull, (a.n + (u32)(ga[i] & 15) + 15) & ~15u}, bases[i] = (ga[i] & 15) >> 2;
                 else bases[i] = (u32)((ga[i] - base) >> 2);
             }
-        } else if (q.type == 2) x = {rebut.gpu, 0x20000};      // déclaré par gcn-recompiler, aucun shader traduit ne le lit
-        else if (q.type == 3) x = {rebut.gpu, 256};
+        } else if (q.type == 2) {
+            x = {VueDuJeu().table, 0x20000};
+            for (u32 j = 0; j + 1 < std::max(16u, (u32)ei.plat); j++) { // ce que les pointeurs des tables peuvent viser : le shader ajoute son propre décalage
+                const u64 a = ap->p[j] | (u64)(ap->p[j + 1] & 0xFF) << 32;
+                if (NumBloc(a) < NBLOCS && !(a & 3) && Cpu(a)) Trace("POINTEUR %08x mot %u : 0x%lx, écriture GPU %u", ei.hash, j, a, EcritPar(a, 4096)), LuParGpu(a, std::min<u32>(8192, (1u << BLOC) - (u32)(a & ((1u << BLOC) - 1))));
+            }
+        }
+        else if (q.type == 3) x = {VueDuJeu().vue, VueDuJeu().taille};    // la mémoire elle-même
         else if (q.type == 4) x = {gpu_gds, 0x10000}, pousse.taille[q.unite] = 0x10000;
         else if (q.type == 5) NonGere("mémoire partagée dans un tampon");
         if (i < 15) sb[ns++] = x;
@@ -268,8 +285,17 @@ static u32 MetaDe(u64 a) {
 static float Demi(u32 h) { const u32 e = h >> 10 & 31, m = h & 1023; const float v = !e ? ldexpf(m, -24) : e == 31 ? 65504.f : ldexpf(m | 1024, (int)e - 25); return h >> 15 & 1 ? -v : v; }
 
 // ---------------------------------------------------------------- état
+static struct { DkVtxAttribState at[16]; DkVtxBufferState bs[16]; DkBufExtents bx[16]; u32 na, nb; } sommets_lies;
 static struct { u32 cle_cible[12], melange[16], prof[8], raster[8], vue[20]; const Compile *vs, *ps; bool tot; } lie;
-void Oublier() { memset(&lie, 0xFF, sizeof lie); }
+void Oublier() { memset(&lie, 0xFF, sizeof lie), sommets_lies.na = sommets_lies.nb = ~0u; }
+static void LierSommets(const DkVtxAttribState* at, u32 na, const DkVtxBufferState* bs, const DkBufExtents* bx, u32 nb) {
+    auto& l = sommets_lies;
+    if (l.na != na || memcmp(l.at, at, na * sizeof *at)) memcpy(l.at, at, na * sizeof *at), l.na = na, dkCmdBufBindVtxAttribState(cmd, at, na);
+    const bool n = l.nb != nb;
+    if (n || memcmp(l.bs, bs, nb * sizeof *bs)) memcpy(l.bs, bs, nb * sizeof *bs), dkCmdBufBindVtxBufferState(cmd, bs, nb);
+    if (n || memcmp(l.bx, bx, nb * sizeof *bx)) memcpy(l.bx, bx, nb * sizeof *bx), dkCmdBufBindVtxBuffers(cmd, 0, bx, nb);
+    l.nb = nb;
+}
 template <int N> static bool Change(u32 (&a)[N], const u32 (&b)[N]) { if (!memcmp(a, b, sizeof b)) return false; memcpy(a, b, sizeof b); return true; }
 static DkBlendFactor Facteur(u32 f) {
     static const u8 t[21] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 33, 34, 16, 17, 18, 19, 35, 36};
@@ -472,7 +498,7 @@ static bool Attributs(const Compile& e, const u32* ud) {
         Lie("sommets %u : 0x%lx, %u octets, pas %u, format %u/%u, décalage %u", n, ad, nr, pas, df, nf, a.decalage);
         n++;
     }
-    dkCmdBufBindVtxAttribState(cmd, at, n), dkCmdBufBindVtxBufferState(cmd, bs, n), dkCmdBufBindVtxBuffers(cmd, 0, bx, n);
+    LierSommets(at, n, bs, bx, n);
     return true;
 }
 static void Champs(const Compile& e) {
@@ -481,7 +507,7 @@ static void Champs(const Compile& e) {
     DkVtxBufferState bs[16];
     DkBufExtents bx[16];
     u32 nb = 0;
-    memset(at, 0, sizeof at);
+    memset(at, 0, sizeof at), memset(bs, 0, sizeof bs);
     for (u32 i = 0; i < e.r.s.nchamps; i++) {
         const ChampInfo& c = e.champs[i];
         at[i].bufferId = c.fente, at[i].offset = c.decalage, at[i].size = (DkVtxAttribSize)tailles[c.composantes], at[i].type = c.entier ? DkVtxAttribType_Uint : DkVtxAttribType_Float;
@@ -489,7 +515,7 @@ static void Champs(const Compile& e) {
     }
     for (u32 i = 0; i < nb; i++) bs[i] = {flux[i].pas, 0}, bx[i] = {flux[i].a, flux[i].n};
     for (u32 i = 0; i < nb; i++) Lie("flux de sommets %u : 0x%lx côté GPU, %u octets, pas %u", i, (u64)flux[i].a, flux[i].n, flux[i].pas);
-    dkCmdBufBindVtxAttribState(cmd, at, e.r.s.nchamps), dkCmdBufBindVtxBufferState(cmd, bs, nb), dkCmdBufBindVtxBuffers(cmd, 0, bx, nb);
+    LierSommets(at, e.r.s.nchamps, bs, bx, nb);
 }
 
 static void Vider(Surface* s, float v, float alpha) {
@@ -542,14 +568,19 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
         const DkShader* s[2] = {&vs->shader, ps ? (tot ? &ps->tot : &ps->shader) : nullptr};
         dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, s, ps ? 2 : 1);
         lie.vs = vs, lie.ps = ps, lie.tot = tot;
-        if (!vs->r.i.nattributs && !vs->r.s.nchamps) dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+        if (!vs->r.i.nattributs && !vs->r.s.nchamps) dkCmdBufBindVtxAttribState(cmd, nullptr, 0), sommets_lies.na = ~0u;
     }
 #ifdef TRACE
     static u64* compte;
     static std::vector<std::tuple<u32, u32, u64>> noms_comptes;
     static DkGpuAddr gpu_compte;
-    const bool compter = muet & 128 && mes.images == 1 && mes.dessins < 4000;
+    const bool compter = muet & 128 && mes.images == (u64)(borne_a ? borne_a : 1) && mes.dessins < 4000;
     if (compter && !compte) Allouer(U_DIVERS, 0x20000, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, (u8**)&compte, &gpu_compte);
+    if (compter && borne_b < 1 << 30) { // dans une seule zone : borne_b = x << 16 | y, 24 pixels de côté
+        const DkScissor z{(u32)borne_b >> 16, (u32)borne_b & 0xFFFF, 24, 24};
+        dkCmdBufSetScissors(cmd, 0, &z, 1);
+        lie.vue[0] = ~0u;
+    }
     if (compter) dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, gpu_compte + mes.dessins * 32);
 #endif
     const DkPrimitive p = prim == 19 ? DkPrimitive_Quads : prim == 6 ? DkPrimitive_TriangleStrip : DkPrimitive_Triangles;
@@ -571,7 +602,7 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
         noms_comptes.push_back({vs->r.i.hash, ps ? ps->r.i.hash : 0, op == 0x2D ? 0 : base_index + (op == 0x35 ? (u64)w[1] * 2 : 0)});
     }
     static u32 suivant;
-    if (compte && mes.images == 3) while (suivant < noms_comptes.size()) { auto& [a, b, c] = noms_comptes[suivant]; Trace("PIXELS dessin %u vs %08x ps %08x : %lu, indices 0x%lx", suivant, a, b, compte[suivant * 4 + 2] - compte[suivant * 4], c); suivant++; }
+    if (compte && mes.images == (u64)(borne_a ? borne_a : 1) + 2) while (suivant < noms_comptes.size()) { auto& [a, b, c] = noms_comptes[suivant]; Trace("PIXELS dessin %u vs %08x ps %08x : %lu, indices 0x%lx", suivant, a, b, compte[suivant * 4 + 2] - compte[suivant * 4], c); suivant++; }
 #endif
     Ecrites(R);
     for (auto& e : ecrits) MarquerGpu(e.a, e.n, ++seq_ecriture);
@@ -663,7 +694,7 @@ void ExecuterLot(const std::vector<Travail_*>& l) {
 }
 
 void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
-    Compile* e = EtagePour(R, 2);
+    Compile* e = EtagePour(sh - 0x2E00, 2);                              // seuls les registres de calcul servent
     Trace("calcul %u cs %08x", mes.calculs, e ? e->r.i.hash : 0);
     if (!e) return;
     if (Fautif(true, e->r.i.hash, 0)) return;
@@ -721,6 +752,7 @@ void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
     const DkShader* s = &e->shader;
     dkCmdBufBindShaders(cmd, DkStageFlag_Compute, &s, 1);
     if (!Muet(2, mes.calculs)) dkCmdBufDispatchCompute(cmd, x, y, z);
+    calculs_envoi++;
     Trace("lance %u : %ux%ux%u", mes.calculs, x, y, z);
     ++seq_ecriture;
     for (auto& w : ecrits) { MarquerGpu(w.a, w.n, seq_ecriture); if (!e->r.i.nstockage && e->role != ROLE_COPIE) EcritureMeta(w.a, w.n); } // un CMASK ou un HTILE recopié n'est pas un effacement
@@ -774,7 +806,9 @@ void Presenter(u64 adresse) {
     if (pas_a_pas) AttendreFin();
     if (file_perdue) return Soumettre();                        // plus de file : l'image est abandonnée, ses rappels se font quand même
     const u64 debut = armGetSystemTick();
+    m_queue.lock();
     const int k = dkQueueAcquireImage(file_gpu, chaine);
+    m_queue.unlock();
     attente_ms += Ms(armGetSystemTick() - debut);              // l'écran, pas du travail
     if (k < 0) return;
     DkImageView v;
@@ -826,7 +860,9 @@ void Presenter(u64 adresse) {
     }
     if (haut_bandeau != 720) poser();
     Soumettre();
-    dkQueuePresentImage(file_gpu, chaine, k);
+    m_queue.lock();
+    if (!dkQueueIsInErrorState(file_gpu)) dkQueuePresentImage(file_gpu, chaine, k);
+    m_queue.unlock();
     mortes.clear();
 }
 

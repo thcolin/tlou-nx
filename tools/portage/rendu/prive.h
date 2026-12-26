@@ -22,7 +22,7 @@ typedef struct {
 void rendu_mesures(RenduMesures *m);
 /* Noms : echelle (en millièmes), tissu, ombres, ao, effets, lisser, agrandir (0 bilinéaire, 1 bicubique, 2 suivi d'arêtes),
  * compression, textures_mio, cache_cpu, barrieres (1 : toujours pleines), directs (1 : sommets calculés tout de suite, un par un),
- * egalite (1 : profondeur égale tolérante), zcull. Prend effet à l'image suivante ; faux si le nom est inconnu. */
+ * egalite (1 : profondeur égale tolérante), zcull, postes (1 : temps par poste, 2 ms de mesure par image). Prend effet à l'image suivante ; faux si le nom est inconnu. */
 bool rendu_regler(const char *nom, int valeur);
 /* Banc d'essai : mémoire à zéro pour la mémoire du jeu, 900 Mio en tout, par blocs de 2 Mio. */
 uint8_t *rendu_test_reserver(uint64_t taille);

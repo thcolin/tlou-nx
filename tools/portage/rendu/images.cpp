@@ -316,15 +316,32 @@ static u32 VueDe(const u32 t[8], u32 type, bool ecrite, Surface** sortie, float*
     if (ech) *ech = s ? s->ech : 1;
     return n.desc;
 }
+struct VueVue { u32 t[8], type, image, generation, desc; float ech; Surface* s; };
 DkResHandle VueLue(const u32 t[8], const Unite& u, float* echelle, bool* attendre) {
-    Surface* s = nullptr;
-    const u32 d = VueDe(t, u.type, false, &s, echelle);
-    if (s && s->seq > seq_barriere) *attendre = true;
-    return d ? d : vue_nulle;
+    static VueVue memo[2048];
+    VueVue& m = memo[(t[0] ^ t[0] >> 9 ^ t[3] ^ t[1] >> 20 ^ u.type) & 2047];
+    if (m.image != (u32)mes.images + 1 || m.generation != generation_surfaces || m.type != u.type || memcmp(m.t, t, 32)) {
+        Surface* s = nullptr;
+        float e = 1;
+        const u32 d = VueDe(t, u.type, false, &s, &e);
+        if (!s && SurfaceA(AdresseImage(t))) { *echelle = e; return d ? d : vue_nulle; } // surface encore jamais dessinée : à revoir
+        memcpy(m.t, t, 32);
+        m.type = u.type, m.image = (u32)mes.images + 1, m.generation = generation_surfaces, m.desc = d ? d : vue_nulle, m.ech = e, m.s = s;
+    }
+    if (m.s && m.s->seq > seq_barriere) *attendre = true;
+    *echelle = m.ech;
+    return m.desc;
 }
 DkResHandle VueEcrite(const u32 t[8], Surface** s) { const u32 d = VueDe(t, 0, true, s, nullptr); return d ? d : vue_nulle; }
 
+static u32 SamplerNeuf(const u32 s[4], bool compare);
 u32 SamplerDe(const u32 s[4], bool compare) {
+    static struct { u32 s[4], cle, n; } memo[256];
+    auto& m = memo[(s[0] ^ s[0] >> 8 ^ s[1] ^ s[2] >> 20 ^ s[3]) & 255];
+    if (m.cle != 1u + compare || memcmp(m.s, s, 16)) memcpy(m.s, s, 16), m.cle = 1u + compare, m.n = SamplerNeuf(s, compare);
+    return m.n;
+}
+static u32 SamplerNeuf(const u32 s[4], bool compare) {
     u64 h = compare;
     for (int i = 0; i < 4; i++) h = (h ^ s[i]) * 0xD6E8FEB86659FD93ull, h ^= h >> 32;
     auto [it, neuf] = samplers.emplace(h, 0);
@@ -355,7 +372,7 @@ u32 SamplerDe(const u32 s[4], bool compare) {
     return it->second = nsamplers++;
 }
 
-void ImagesEcrites(u64 a, u64 n) { for (auto& [c, t] : textures) if (t && t->adresse < a + n && a < t->adresse + t->octets) t->verifie = (u32)mes.images - 100; }
+void ImagesEcrites(u64 a, u64 n) { for (auto& [c, t] : textures) if (t && t->adresse < a + n && a < t->adresse + t->octets) t->verifie = (u32)mes.images - 100, generation_surfaces++; }
 void ImageSuivante() {
     static int avant[4] = {-1};
     const int ici[4] = {reglages[R_ECHELLE].valeur, reglages[R_OMBRES].valeur, reglages[R_COMPRESSION].valeur, 0};

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Capture une image complète du jeu sur le Mac, sous le verrou partagé.
 # PS4_TLOU_FLUX=10 : dix images de suite, avec les appels du jeu, pour tools/portage/rendu ; PENDANT : manette pendant la capture.
+# TITRE=1 : à l'écran titre, sans charger de niveau.
 # Usage : capturer.sh <dossier de l'app modifiée par capture-mac.patch> <dossier ps4> <sortie> <valeurs à écrire> <niveau>
 set -u
 ici=$(cd "$(dirname "$0")" && pwd)
@@ -25,10 +26,12 @@ done
 [ -n "$pid" ] || exit 1
 # sous 40 images/s le menu perd des appuis
 for _ in $(seq 60); do [ "$(grep -oE 'perf: [0-9.]+ fps' "$out/jeu.log" | tail -2 | awk '$2 >= 40' | wc -l)" -eq 2 ] && break; sleep 10; vivant titre; done
+if [ -z "${TITRE:-}" ]; then
 echo "$niveau" > "$out/niveau.txt"; sleep 1
 pad shot "$X" "w 3000" "$X" "w 2500" "$BAS" "w 700" "$BAS" "w 700" "$X" "w 2000" "$X" "w 2000" \
     "$X" "w 2000" "$X" "w 6000" "$CARRE" "w 3000" "$GAUCHE" "w 500" "$X"
 for _ in $(seq 10); do sleep 10; vivant chargement; done
+fi
 [ -z "${MARCHE:-}" ] || { pad "$MARCHE"; sleep 8; }
 grep -oE 'perf: [0-9.]+ fps' "$out/jeu.log" | tail -1
 pad shot "w 1500" flux ${PENDANT:+"$PENDANT"}

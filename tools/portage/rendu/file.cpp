@@ -20,10 +20,14 @@ static RenduMesures vues_mes;                    // copie rendue à rendu_mesure
 bool emulateur, file_perdue;
 void CausePanne(DkQueue q, char* o, size_t n);
 void Condamner(DkQueue q);
+extern "C" bool AttendreFence(DkFence* f, s32 us);
+bool FileEnErreur(DkQueue q);
+std::mutex m_queue;                                // la file de deko3d : le fil de rendu s'en sert, le fil de fin la vérifie
 TravailVu travail_vu;
 u32 dernier_lot;
 const char *rendu_pack, *rendu_repli;
-Reglage reglages[R_NOMBRE] = {{"echelle", 750}, {"tissu", 1}, {"ombres", 0}, {"ao", 0}, {"effets", 0}, {"lisser", 1}, {"agrandir", 2}, {"compression", 1}, {"textures_mio", 220}, {"cache_cpu", 1}, {"barrieres", 0}, {"directs", 0}, {"egalite", 0}, {"zcull", 1}};
+Reglage reglages[R_NOMBRE] = {{"echelle", 750}, {"tissu", 1}, {"ombres", 0}, {"ao", 0}, {"effets", 0}, {"lisser", 1}, {"agrandir", 2}, {"compression", 1}, {"textures_mio", 220}, {"cache_cpu", 1}, {"barrieres", 0}, {"directs", 0}, {"egalite", 0}, {"zcull", 1}, {"postes", 0}};
+u32 calculs_envoi;
 u64 poste_t[P_NOMBRE], poste_h;
 int poste_ici = P_ATTENTE;
 u32 contexte = 1;
@@ -109,7 +113,8 @@ void Rendre(int usage, DkMemBlock b) { octets[usage] -= dkMemBlockGetSize(b); dk
 // ---------------------------------------------------------------- envois
 struct Etiquette { u64 a; u32 type, bas, haut, irq; bool interruption; };
 struct Envoi {
-    u32 numero, seq;
+    u32 numero, seq, calculs = 0, no_image = 0;
+    bool parti = false;                            // faux : la file était déjà en panne
     u64 anneau;
     std::string etat;                              // ce qu'il lie, en mode travail par travail
     TravailVu vu;                                  // le dernier dessin ou calcul
@@ -128,15 +133,33 @@ static std::deque<std::unique_ptr<Envoi>> partis; // sous m_fin
 static std::mutex m_fin;
 static std::condition_variable c_fin, c_parti;
 static std::vector<DkCmdBuf> cmds_libres;
-static u64 tete = 0, libre = 0;                    // anneau, en octets depuis toujours
+static u64 tete = 0, libre = 0, debut_envoi = 0;                    // anneau, en octets depuis toujours
 static u32 presents;
 u32 numero_envoi;
 struct Copie { DkGpuAddr de, vers; u32 n; };
 struct Trou { size_t place; u32 seq; std::vector<Travail_*> lots; std::vector<Copie> copies; };
 static std::vector<Trou> trous;
 static std::vector<DkCmdList> listes;
-struct Virtuelle { u64 valeur; u32 type, envoi; };
-static std::unordered_map<u64, Virtuelle> virtuelles; // étiquettes écrites par le GPU plus tard, déjà vraies pour nos files
+struct Virtuelle { u64 a, valeur; u32 type, envoi; };
+static u32 envoi_fini;                             // les étiquettes d'un envoi fini sont en mémoire
+static struct Etiquettes_ {
+    static constexpr u32 N = 16384;
+    Virtuelle t[N];
+    static u32 Rang(u64 a) { return (u32)(a >> 2 ^ a >> 13) & (N - 1); }
+    Virtuelle* Trouver(u64 a) {
+        for (u32 i = Rang(a), k = 0; k < 256 && t[i].a; k++, i = (i + 1) & (N - 1)) if (t[i].a == a) return t[i].envoi > envoi_fini ? &t[i] : nullptr;
+        return nullptr;
+    }
+    void Poser(u64 a, u64 valeur, u32 type, u32 envoi) {
+        Virtuelle* v = nullptr;
+        for (u32 i = Rang(a), k = 0; k < 256; k++, i = (i + 1) & (N - 1)) {
+            if (t[i].a == a || !t[i].a) { if (!v || t[i].a == a) v = &t[i]; break; }
+            if (!v && t[i].envoi <= envoi_fini) v = &t[i]; // place périmée ; on cherche encore l'adresse plus loin
+        }
+        if (!v) { NonGere("trop d'étiquettes en attente"); return; }
+        *v = {a, valeur, type, envoi};
+    }
+} virtuelles; // étiquettes écrites par le GPU plus tard, déjà vraies pour nos files
 struct Repere { u64 compteur, temps; };
 static Repere* reperes;
 static DkGpuAddr gpu_reperes;
@@ -185,9 +208,7 @@ static void Recolter(bool attendre) {               // m_fin libre
         seq_fini = e->seq, libre = e->anneau, epoque++;
         if (e->image) presents--;
         for (auto& f : e->differes) f();
-        for (auto& t : e->etiquettes) if (auto v = virtuelles.find(t.a); v != virtuelles.end() && v->second.envoi == e->numero) virtuelles.erase(v);
-        const u32 k = e->numero % 64 * 2;
-        if (const double d = (double)(reperes[k + 1].temps - reperes[k].temps) * 625 / 384 / 1e6; d >= 0 && d < 1e6) mes.gpu_ms += d; // rien d'écrit si l'envoi s'est perdu
+        envoi_fini = e->numero;
         for (DkCmdBuf c : {e->c, e->trous}) dkCmdBufClear(c), cmds_libres.push_back(c);
         l.lock();
     }
@@ -220,7 +241,7 @@ static void Commencer() {
     ici->numero = ++numero_envoi, ici->c = NouveauCmd(), ici->trous = NouveauCmd();
     cmd = ici->c;
     DebutEnvoi();
-    taches = 0;
+    taches = 0, calculs_envoi = 0, debut_envoi = tete;
 }
 static void Panne(Envoi* e);
 static DkQueueMaker modele_file;
@@ -268,6 +289,13 @@ void Soumettre() {
 #ifdef TRACE
     if (muet & 1) listes.clear();
 #endif
+    ici->calculs = calculs_envoi, ici->no_image = (u32)mes.images;
+    for (;;) { // et tout ce qui est parti compte
+        u32 k = calculs_envoi;
+        { std::lock_guard l(m_fin); for (auto& p : partis) k += p->calculs; if (partis.empty()) k = 0; }
+        if (k <= 450) break;
+        Recolter(true);
+    }
     if (pas_a_pas && place && !file_perdue) {       // les sommets à la demande partent d'abord, seuls : une panne dit si c'est eux
         for (size_t i = 0; i < place; i++) if (listes[i]) dkQueueSubmitCommands(file_gpu, std::exchange(listes[i], 0));
         DkFence f;
@@ -280,11 +308,14 @@ void Soumettre() {
             Panne(&e);
         }
     }
-    if (!file_perdue) {                             // après une panne, le jeu continue sans image plutôt que d'attendre
+    m_queue.lock();
+    if (!file_perdue && !FileEnErreur(file_gpu)) {  // après une panne, le jeu continue sans image plutôt que d'attendre
         for (DkCmdList l : listes) if (l) dkQueueSubmitCommands(file_gpu, l);
         dkQueueSignalFence(file_gpu, &ici->fin, true);
         dkQueueFlush(file_gpu);
+        ici->parti = true;
     }
+    m_queue.unlock();
     listes.clear();
     if (pas_a_pas) ici->etat = std::move(etat_lie), etat_lie.clear();
     ici->vu = travail_vu, ici->seq = seq_ecriture, ici->anneau = tete, seq_barriere = seq_ecriture;
@@ -304,7 +335,9 @@ void AttendreFin() {
 void Respirer() {
     if (pas_a_pas && taches) AttendreFin();
     if (emulateur && taches >= 60 && !Muet(1, 0)) Soumettre();       // sans lots, Ryujinx refuse un envoi de plusieurs centaines de calculs
-    u64 debut; { std::lock_guard l(m_fin); debut = partis.empty() ? libre : partis.back()->anneau; } if (tete - debut > taille_anneau / 2) Soumettre(); }
+    // La file du noyau tient 2048 entrées, un calcul en prend deux ou trois : au-delà, deko3d s'arrête net
+    if (tete - debut_envoi > taille_anneau / 2 || calculs_envoi >= 200) Soumettre();
+}
 void Barriere(bool pleine) {
     pleine |= reglages[R_BARRIERES].valeur;
     dkCmdBufBarrier(cmd, pleine ? DkBarrier_Full : DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | (pleine ? DkInvalidateFlags_L2Cache : 0)); // une copie passe par un autre moteur
@@ -323,6 +356,7 @@ static Trou& TrouPour(u32 seq) {
 void CopierDansTrou(DkGpuAddr de, DkGpuAddr vers, u32 n, u32 seq) { TrouPour(seq).copies.push_back({de, vers, n}); }
 u32 LancerDansTrou(Travail_* t) { Trou& o = TrouPour(0); o.lots.push_back(t); return o.seq; }
 
+static struct { u32 image; double ms; } gpu_images_ms[8]; // sous m_fin
 static void Etiqueter(const Etiquette& t) {         // le GPU est passé
     u32* p = (u32*)Cpu(t.a);
     if (p) {
@@ -350,7 +384,9 @@ static void Fin(void*) {                            // second fil
             if (!e) return;
         }
         for (u32 essai = 0; !file_perdue; essai++) {
-            const bool passe = dkFenceWait(&e->fin, 500000000) == DkResult_Success, erreur = dkQueueIsInErrorState(file_gpu); // une file en erreur débloque ses attentes
+            const bool passe = e->parti && AttendreFence(&e->fin, 500000);
+            bool erreur = false;
+            if (!passe) { std::lock_guard l(m_queue); erreur = FileEnErreur(file_gpu); }
 #ifdef TRACE
             if (muet & 64 && (pas_a_pas ? !e->vu.calcul && e->vu.a && mes.images == 10 && e->vu.numero == 610 : e->numero == 60)) { Panne(e); break; } // panne simulée
 #endif
@@ -358,6 +394,14 @@ static void Fin(void*) {                            // second fil
             if (erreur || essai >= (emulateur ? 1200u : 8u)) Panne(e);
         }
         Trace("fini %u", e->numero);
+        {
+            const u32 k = e->numero % 64 * 2;
+            const double d = (double)(reperes[k + 1].temps - reperes[k].temps) * 625 / 384 / 1e6;
+            std::lock_guard l(m_fin);
+            auto& g = gpu_images_ms[e->no_image % 8];
+            if (g.image != e->no_image) g = {e->no_image, 0};
+            if (d >= 0 && d < 1e6) g.ms += d;      // rien d'écrit si l'envoi s'est perdu
+        }
         for (auto& t : e->etiquettes) Etiqueter(t);
         if (e->releve) e->releve();
         if (e->atteint) e->atteint(e->donnee);
@@ -391,7 +435,7 @@ static u64 base_indirecte;
 static u64 A(u32 b, u32 h) { return (u64)b | (u64)(h & 0xFFFF) << 32; }
 
 static void PoserEtiquette(u64 a, u32 type, u32 bas, u32 haut, bool irq, u32 num) {
-    if (type) virtuelles[a] = {type == 1 ? bas : (u64)bas | (u64)haut << 32, type, ici->numero};
+    if (type) virtuelles.Poser(a, type == 1 ? bas : (u64)bas | (u64)haut << 32, type, ici->numero);
     ici->etiquettes.push_back({a, type, bas, haut, num, irq});
     taches++;
 }
@@ -399,8 +443,8 @@ static bool Satisfait(const u32* p) {
     if (!(p[0] >> 4 & 1)) return true;
     const u64 a = A(p[1] & ~3u, p[2]);
     u32 v;
-    if (auto it = virtuelles.find(a); it != virtuelles.end()) { if (it->second.type >= 3) return true; v = (u32)it->second.valeur; }
-    else if (it = virtuelles.find(a - 4); it != virtuelles.end() && it->second.type == 2) v = (u32)(it->second.valeur >> 32);
+    if (const Virtuelle* w = virtuelles.Trouver(a)) { if (w->type >= 3) return true; v = (u32)w->valeur; }
+    else if (w = virtuelles.Trouver(a - 4); w && w->type == 2) v = (u32)(w->valeur >> 32);
     else { const u32* m = (const u32*)Cpu(a); if (!m) return true; v = __atomic_load_n(m, __ATOMIC_ACQUIRE); }
     v &= p[4];
     switch (p[0] & 7) { case 1: return v < p[3]; case 2: return v <= p[3]; case 3: return v == p[3]; case 4: return v != p[3]; case 5: return v >= p[3]; case 6: return v > p[3]; default: return true; }
@@ -409,7 +453,7 @@ static void EcrireMemoire(u64 a, const void* d, u32 n) {       // dans l'ordre d
     if (!n) return;
     const DkGpuAddr g = Gpu(a, n, true);
     if (!g) return;
-    if (n == 4 || n == 8) { u64 v = 0; memcpy(&v, d, n); virtuelles[a] = {v, n == 4 ? 1u : 2u, ici->numero}; ici->etiquettes.push_back({a, n == 4 ? 1u : 2u, (u32)v, (u32)(v >> 32), 0, false}); }
+    if (n == 4 || n == 8) { u64 v = 0; memcpy(&v, d, n); virtuelles.Poser(a, v, n == 4 ? 1u : 2u, ici->numero); ici->etiquettes.push_back({a, n == 4 ? 1u : 2u, (u32)v, (u32)(v >> 32), 0, false}); }
     const Tranche t = Prendre(n);
     memcpy(t.cpu, d, n);
     Barriere(true);
@@ -449,10 +493,7 @@ static void Entrer(Suite* f, const u32* p, bool anneau) {
 static void Calcul(FileJeu* q, bool graphique, u32 x, u32 y, u32 z) {
     if (!x || !y || !z) return;
     Respirer();
-    static u32 garde[0x100];
-    if (!graphique) memcpy(garde, &R[0x2E00], sizeof garde), memcpy(&R[0x2E00], q->cs, sizeof q->cs);
-    Calculer(R, &R[0x2E00], x, y, z);
-    if (!graphique) memcpy(&R[0x2E00], garde, sizeof garde);
+    Calculer(R, graphique ? &R[0x2E00] : q->cs, x, y, z);
     taches++;
 }
 static void Dessin(u32 op, const u32* p) { Respirer(); Dessiner(R, op, p, base_index, type_index, instances, cbd, dbd); taches++; }
@@ -477,12 +518,16 @@ static bool Avancer(FileJeu* q, Suite* f, bool graphique, bool ce, bool force) {
         case 0x76: registres(0x2C00); break;
         case 0x79: registres(0xC000); break;
         case 0x69: { // le jeu met la taille utile des cibles dans un NOP derrière leurs registres
-            registres(0xA000);
-            contexte++;
+            const u32 q0 = 0xA000 + (p[0] & 0xFFFF);
+            if (q0 + n - 1 <= 0x10000 && memcmp(&R[q0], p + 1, (n - 1) * 4)) registres(0xA000), contexte++; // le jeu réécrit surtout les mêmes valeurs
+            const u32 avant[2] = {dbd, contexte};
+            u32 cbd_avant[8];
+            memcpy(cbd_avant, cbd, sizeof cbd);
             const u32 r = p[0] & 0xFFFF, k = n - 1, reste = c->n - (c->pc + 2);
             const auto indice = [&](u32 i) { return i + 1 < reste && p[1 + i] == 0xC0001000u ? p[2 + i] : 0; };
             for (u32 i = 0; i < 8; i++) if (r == 0x318 + 15 * i) cbd[i] = k == 14 || k == 13 || k == 11 ? indice(k) : 0; else if (r == 0x31F + 15 * i && k == 4) cbd[i] = indice(4);
             if (r == 0x10) dbd = k == 8 ? indice(20) : 0;
+            if (dbd != avant[0] || memcmp(cbd, cbd_avant, sizeof cbd)) contexte++;
             break;
         }
         case 0x11: if ((p[0] & 15) == 1) base_indirecte = A(p[1] & ~7u, p[2]); break;
@@ -508,7 +553,7 @@ static bool Avancer(FileJeu* q, Suite* f, bool graphique, bool ce, bool force) {
         default: break;
         }
         switch (op) {
-        case 0x3C: if (!ce && !Satisfait(p)) { if (!force) return false; NonGere("attente abandonnée, adresse 0x%lx", A(p[1], p[2])); force = false; } break;
+        case 0x3C: if (!ce && !Satisfait(p)) { if (!force) return false; { const u32* m = (const u32*)Cpu(A(p[1] & ~3u, p[2])); const Virtuelle* w = virtuelles.Trouver(A(p[1] & ~3u, p[2])); NonGere("attente abandonnée : adresse 0x%lx, voulu %u (condition %u), en mémoire %u%s", A(p[1], p[2]), p[3], p[0] & 7, m ? *m : 0, w ? ", étiquette en route" : ""); } force = false; } break;
         case 0x37: { const u32 v = p[0] >> 8 & 15; if ((v == 1 || v == 2 || v == 5) && n > 3 && !(p[0] >> 16 & 1)) EcrireMemoire(A(p[1] & ~3u, p[2]), p + 3, (n - 3) * 4); break; }
         case 0x33: case 0x3F: c->pc += 1 + n; if (op == 0x3F || ce) Entrer(f, p, !graphique); continue;
         case 0x22: if (const u32* m = (const u32*)Cpu(A(p[0] & ~3u, p[1])); m && !*m) saut = p[n - 1] & 0x3FFF; break;
@@ -576,6 +621,7 @@ static bool Executer(FileJeu* q, Tache* t, bool graphique, bool force) {
 }
 static void Boucle(void*) {
     static double cpu;
+    u64 progres = 0;                                // dernière tâche finie, toutes files confondues
     u64 creux = 0;                                  // depuis quand il n'y a plus rien à lire
     std::unique_lock l(m_files);
     while (!arret) {
@@ -585,13 +631,14 @@ static void Boucle(void*) {
             if (q->t.empty()) continue;
             Tache* t = &q->t.front();
             const u64 h = armGetSystemTick();
-            const bool force = q->attente && Ms(h - q->attente) > 2000;
+            const bool force = q->attente && Ms(h - std::max(q->attente, progres)) > 2000; // plus personne n'avance
             l.unlock();
             attente_ms = 0;
             const bool ok = Executer(q, t, i == GRAPHIQUE, force);
             cpu += Ms(armGetSystemTick() - h) - attente_ms;
             if (ok && t->presente) vues_mes.cpu_ms = cpu, cpu = 0;
             l.lock();
+            if (ok) progres = armGetSystemTick();
             if (ok) q->attente = 0, q->t.pop_front(), en_cours--, fait = true;
             else { if (!q->attente || force) q->attente = h; reste = true; }
         }
@@ -731,5 +778,10 @@ bool rendu_test_memoire(uint64_t a) {
     if (r != DkResult_Success) file_perdue = true;
     return r == DkResult_Success && lu == 0x400 && ecrit == 0x400;
 }
-void rendu_mesures(RenduMesures* m) { std::lock_guard l(m_files); *m = vues_mes; }
+void rendu_mesures(RenduMesures* m) {
+    { std::lock_guard l(m_files); *m = vues_mes; }
+    std::lock_guard l(m_fin);
+    const u32 i = (u32)m->images - 1;               // l'image finie ; son dernier envoi peut courir encore si on n'a pas attendu
+    m->gpu_ms = gpu_images_ms[i % 8].image == i ? gpu_images_ms[i % 8].ms : 0;
+}
 bool rendu_regler(const char* nom, int v) { std::lock_guard l(m_files); for (int i = 0; i < R_NOMBRE; i++) if (!strcmp(reglages[i].nom, nom)) { demandes[i] = {reglages[i].nom, v}; return true; } return false; }

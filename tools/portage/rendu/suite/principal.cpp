@@ -28,8 +28,9 @@ u32 __nx_applet_exit_mode = 0;
 }
 extern bool emulateur;
 #define DOSSIER "sdmc:/switch/tlou-suite/"
-#define ESSAI 7
-#define TITRE "TLOU essai 7"
+#define ESSAI 8
+#define TITRE "TLOU essai 8"
+#define JOURNAL "journal-essai8.txt"
 static u64 t_debut;
 static double Ms(u64 t) { return t * 1000.0 / armGetSystemTickFreq(); }
 static void Dire(const char* f, ...) {
@@ -43,6 +44,13 @@ static void Dire(const char* f, ...) {
     if (g_gow3_log_file) { fprintf(g_gow3_log_file, "[%8.2f] %s\n", Ms(armGetSystemTick() - t_debut) / 1000, b); gow3_log_flush(); }
     mutexUnlock(&m);
 }
+// deko3d et libnx s'arrêtent d'eux-mêmes sur une erreur, sans rien dire : on passe avant (option --wrap de l'éditeur de liens).
+static void Tomber(const char* quoi, u32 code, void* depuis);
+extern "C" {
+void _start(void);
+void __wrap__ZN2dk6detail10RaiseErrorE8DkResult(int r) { Tomber("deko3d", (u32)r, __builtin_return_address(0)); }
+void __wrap_diagAbortWithResult(Result r) { Tomber("libnx", r, __builtin_return_address(0)); }
+}
 // Une fenêtre du système : elle s'affiche même quand le GPU ne répond plus à l'application.
 static void Montrer(const char* etat, const char* phrase) {
     Dire("CONCLUSION : %s. %s", etat, phrase);
@@ -52,35 +60,49 @@ static void Montrer(const char* etat, const char* phrase) {
     snprintf(l, sizeof l, "%s\n\n%s\n\nTu as bien fait, il n'y a rien à relancer. Le journal dit où.", t, phrase);
     if (R_SUCCEEDED(errorApplicationCreate(&c, t, l))) errorApplicationSetNumber(&c, ESSAI), errorApplicationShow(&c);
 }
+static void Pile(FILE* f, u64 fp) { // décalages à donner tels quels à addr2line, avec l'ELF de cette construction
+    for (int i = 0; i < 30 && fp && !(fp & 7); i++) {
+        MemoryInfo m;
+        u32 p;
+        if (R_FAILED(svcQueryMemory(&m, &p, fp)) || !(m.perm & Perm_R)) break;
+        fprintf(f, "  +0x%lx\n", ((u64*)fp)[1] - (u64)&_start);
+        fp = *(u64*)fp;
+    }
+    fflush(f);
+}
+static void Finir(const char* phrase) { // le journal est écrit : l'écran, puis la sortie
+    static bool encore;
+    if (FILE* f = g_gow3_log_file) g_gow3_log_file = nullptr, fclose(f); // fermé d'abord : le système garde sinon les dernières lignes pour lui
+    if (!encore) {
+        encore = true;
+        ErrorApplicationConfig e;
+        char l[400];
+        snprintf(l, sizeof l, TITRE " : PLANTAGE\n\n%s\n\nTu as bien fait, il n'y a rien à relancer. Le journal dit où.", phrase);
+        if (R_SUCCEEDED(errorApplicationCreate(&e, TITRE " : PLANTAGE", l))) errorApplicationSetNumber(&e, ESSAI), errorApplicationShow(&e);
+    }
+    svcExitProcess();
+}
+static FILE* JournalPlantage() { if (!g_gow3_log_file) g_gow3_log_file = fopen(DOSSIER JOURNAL, "a"); return g_gow3_log_file; }
+static void Tomber(const char* quoi, u32 code, void* depuis) {
+    char m[160];
+    snprintf(m, sizeof m, "%s s'est arrêté lui-même, code 0x%x%s.", quoi, code, rendu_test_pannes() ? ", après une panne du GPU" : "");
+    if (FILE* f = JournalPlantage()) fprintf(f, "PLANTAGE : %s\n  +0x%lx\n", m, (u64)depuis - (u64)&_start), Pile(f, (u64)__builtin_frame_address(0));
+    Finir(m);
+}
 extern "C" {
-void _start(void);
 alignas(16) u8 __nx_exception_stack[0x10000];
 u64 __nx_exception_stack_size = sizeof __nx_exception_stack;
 void __libnx_exception_handler(ThreadExceptionDump* c) {
     static bool encore;
-    const u64 base = (u64)&_start;               // début du programme : ces décalages se donnent tels quels à addr2line
-    if (!encore) {
+    const u64 base = (u64)&_start;
+    if (FILE* f = encore ? nullptr : JournalPlantage()) { // sans le verrou du journal : le fil tombé le tient peut-être
         encore = true;
-        g_gow3_log_file ? (void)0 : (void)(g_gow3_log_file = fopen(DOSSIER "journal-essai7.txt", "a"));
-        if (FILE* f = g_gow3_log_file) { // sans le verrou du journal : le fil tombé le tient peut-être
-            fprintf(f, "PLANTAGE : erreur 0x%x, adresse 0x%lx, programme en 0x%lx\n  pc +0x%lx\n  lr +0x%lx\n", c->error_desc, c->far.x, base, c->pc.x - base, c->lr.x - base);
-            for (int i = 0; i < 29; i++) fprintf(f, "  x%d %lx%s", i, c->cpu_gprs[i].x, i % 6 == 5 ? "\n" : "");
-            fprintf(f, "\n");
-            fflush(f);
-            u64 fp = c->fp.x;
-            for (int i = 0; i < 30 && fp && !(fp & 7); i++) {
-                MemoryInfo m; u32 p;
-                if (R_FAILED(svcQueryMemory(&m, &p, fp)) || !(m.perm & Perm_R)) break;
-                fprintf(f, "  +0x%lx\n", ((u64*)fp)[1] - base);
-                fp = *(u64*)fp;
-            }
-            fflush(f);
-        }
-        ErrorApplicationConfig e;
-        if (R_SUCCEEDED(errorApplicationCreate(&e, TITRE " : PLANTAGE", TITRE " : PLANTAGE\n\nLe programme s'est arrêté sur une erreur, avant la fin.\n\nTu as bien fait, il n'y a rien à relancer. Le journal dit où."))) errorApplicationSetNumber(&e, ESSAI), errorApplicationShow(&e);
+        fprintf(f, "PLANTAGE : erreur 0x%x, adresse 0x%lx, programme en 0x%lx\n  pc +0x%lx\n  lr +0x%lx\n", c->error_desc, c->far.x, base, c->pc.x - base, c->lr.x - base);
+        for (int i = 0; i < 29; i++) fprintf(f, "  x%d %lx%s", i, c->cpu_gprs[i].x, i % 6 == 5 ? "\n" : "");
+        fprintf(f, "\n");
+        Pile(f, c->fp.x);
     }
-    if (g_gow3_log_file) fclose(g_gow3_log_file);
-    svcExitProcess();
+    Finir("Le programme s'est arrêté sur une erreur, avant la fin.");
 }
 }
 
@@ -166,8 +188,37 @@ static bool Charger(const char* chemin) {
     fclose(f);
     return !evs.empty();
 }
+// Les pages capturées portent déjà les étiquettes que le GPU du Mac avait écrites. Remises telles quelles, elles libéreraient nos
+// attentes trop tôt. etiquettes.bin dit quel appel écrit quoi : le mot est remis à zéro quand cet appel part, et la capture n'y touche plus.
+struct Etiquette { u64 a; u32 valeur, appel; };                      // bit 31 de l'appel : la valeur est une date
+static std::unordered_map<u64, std::vector<Etiquette>> par_page;    // pages de 16 Kio
+static std::vector<std::vector<Etiquette>> par_appel;
+static void LireEtiquettes(const char* chemin) {
+    FILE* f = fopen(chemin, "rb");
+    if (!f) { Dire("etiquettes.bin absent : des calculs partiront trop tôt"); return; }
+    par_appel.resize(evs.size());
+    size_t n = 0;
+    for (Etiquette e; fread(&e, sizeof e, 1, f) == 1; n++) if ((e.appel & 0x7FFFFFFF) < evs.size()) par_page[e.a & ~16383ull].push_back(e), par_appel[e.appel & 0x7FFFFFFF].push_back(e);
+    fclose(f);
+    Dire("%zu écritures du GPU connues, dans %zu pages", n, par_page.size());
+}
 static void Poser(const Evenement& e) { // seulement ce qui diffère : écrit par l'image d'avant, ou par le tour d'avant
-    for (auto& [a, p] : e.pages) if (u8* m = Memoire(a)) { armDCacheFlush(m, 16384); if (memcmp(m, p, 16384)) memcpy(m, p, 16384), rendu_memoire_ecrite(a, 16384); }
+    const u32 ici = (u32)(&e - evs.data());
+    for (auto& [a, p] : e.pages) {
+        u8* m = Memoire(a);
+        if (!m) continue;
+        armDCacheFlush(m, 16384);
+        if (!memcmp(m, p, 16384)) continue;
+        auto it = par_page.find(a);
+        if (it == par_page.end()) { memcpy(m, p, 16384), rendu_memoire_ecrite(a, 16384); continue; }
+        static u8 garde[4096];                                       // mots que le GPU possède : jamais réécrits, il peut les écrire en ce moment. Une image fait 57 appels, au-delà le jeu a repris la place
+        memset(garde, 0, sizeof garde);
+        for (auto& t : it->second) if (const u32 w = t.appel & 0x7FFFFFFF; w < ici && ici - w <= 60 && (t.appel >> 31 || ici - w <= 3 || *(const u32*)(p + (t.a - a)) == t.valeur)) garde[(t.a - a) >> 2] = 1;
+        bool change = false;
+        for (u32 i = 0; i < 4096; i++) if (!garde[i] && ((u32*)m)[i] != ((const u32*)p)[i]) ((u32*)m)[i] = ((const u32*)p)[i], change = true;
+        if (change) rendu_memoire_ecrite(a, 16384);
+    }
+    if (ici < par_appel.size()) for (auto& t : par_appel[ici]) if (!(t.appel >> 31)) if (u8* m = Memoire(t.a)) __atomic_store_n((u32*)m, t.valeur ? 0u : ~0u, __ATOMIC_RELEASE);
 }
 static u32 depart[2];
 static bool EtatInitial() { // registres, constantes et GDS de la capture, par un tampon de commandes à nous
@@ -282,24 +333,21 @@ static bool Profil() {
 struct Essai { const char *nom, *cle; int valeur; const char* cle2; int valeur2; };
 static const Essai essais[] = {
     {"réglage par défaut", nullptr, 0, nullptr, 0},
-    {"sans compression", "compression", 0, nullptr, 0},
-    {"sans Zcull", "zcull", 0, nullptr, 0},
-    {"barrières toujours pleines", "barrieres", 1, nullptr, 0},
-    {"sommets calculés tout de suite, un par un", "directs", 1, nullptr, 0},
-    {"profondeur égale tolérante", "egalite", 1, nullptr, 0},
+    {"avec le temps par poste", "postes", 1, nullptr, 0},
     {"tissu figé", "tissu", 0, nullptr, 0},
     {"tissu une image sur deux", "tissu", 2, nullptr, 0},
     {"avec occlusion ambiante", "ao", 1, nullptr, 0},
     {"avec les effets de fin", "effets", 1, nullptr, 0},
     {"1280x720", "echelle", 1000, nullptr, 0},
     {"textures : 160 Mio au plus", "textures_mio", 160, nullptr, 0},
+    {"sommets calculés tout de suite, un par un", "directs", 1, nullptr, 0},
 };
-static int Defaut(const char* c) { return !strcmp(c, "tissu") || !strcmp(c, "compression") || !strcmp(c, "zcull") ? 1 : !strcmp(c, "echelle") ? 750 : !strcmp(c, "textures_mio") ? 220 : 0; }
+static int Defaut(const char* c) { return !strcmp(c, "tissu") ? 1 : !strcmp(c, "echelle") ? 750 : !strcmp(c, "textures_mio") ? 220 : 0; }
 
 int main(int, char**) {
     t_debut = armGetSystemTick();
     mkdir("sdmc:/switch", 0777), mkdir("sdmc:/switch/tlou-suite", 0777), mkdir("sdmc:/switch/tlou-suite/images", 0777);
-    g_gow3_log_file = fopen(DOSSIER "journal-essai7.txt", "w");
+    g_gow3_log_file = fopen(DOSSIER JOURNAL, "w");
     remove(DOSSIER "panne.txt");
     memset(&g_settings, 0, sizeof g_settings);
     g_settings.cpu_mhz = 1785, g_settings.gpu_mhz = 768, g_settings.mem_mhz = 1600, g_settings.clock_mode = GOW3_CLOCK_PROJECT;
@@ -333,6 +381,8 @@ int main(int, char**) {
             for (int v; fscanf(f, "%31s %d", n, &v) == 2;) Dire("réglage %s = %d%s", n, v, rendu_regler(n, v) ? "" : " : inconnu");
             fclose(f);
         }
+        LireEtiquettes(DOSSIER "etiquettes.bin");
+        if (access(DOSSIER "tomber.txt", F_OK) == 0) diagAbortWithResult(MAKERESULT(359, 1)); // pour vérifier l'écran PLANTAGE
         ok = EtatInitial();
         const bool memoire = ok;
         std::vector<RenduMesures> d;
@@ -374,16 +424,16 @@ int main(int, char**) {
             RenduMesures m;
             rendu_mesures(&m);
             Dire("RÉSULTAT %2zu %-50s GPU %6.2f ms (pire %6.2f), processeur %6.2f dont cache %5.2f ; %u Mio ; horloges %u/%u/%u", e + 1, x.nom, b.gpu, b.pire, b.cpu, b.cache, m.mio[0] + m.mio[1] + m.mio[2] + m.mio[3] + m.mio[4] + m.mio[5], nx_clock_get_mhz(0), nx_clock_get_mhz(1), nx_clock_get_mhz(2));
-            if (b.n) {
+            if (b.n && x.cle && !strcmp(x.cle, "postes")) {
                 std::string l;
                 char k[60];
                 for (int i = 1; i < P_NOMBRE; i++) snprintf(k, sizeof k, "%s%s %.1f", i > 1 ? ", " : "", noms_postes[i], b.postes[i] / b.n), l += k;
                 Dire("   processeur par poste, ms : %s ; par image : %.0f envois, %.0f barrières, %.0f tables lues et %.0f reprises, %.0f états repris, %.0f sommets lancés trop tard", l.c_str(), b.envois / b.n, b.barrieres / b.n, b.tables / b.n, b.evitees / b.n, b.etats / b.n, b.tardifs / b.n);
             }
+            if (!e && ok) ok = Profil();                // tôt : un plantage plus loin ne le perd pas
             if (x.cle) rendu_regler(x.cle, Defaut(x.cle));
         }
     }
-    if (ok && !rendu_test_mort()) Bandeau("Relevé du processeur", "Ne touche à rien : TERMINÉ s'affichera à la fin.", 0.98f), ok = Profil();
     char fin[300];
     const u32 pannes = r ? 0 : rendu_test_pannes();
     if (r) snprintf(fin, sizeof fin, "Le rendu n'a pas démarré (%d).", r);

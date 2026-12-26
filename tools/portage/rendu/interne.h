@@ -16,7 +16,7 @@
 #include "prive.h"
 
 struct Reglage { const char* nom; int valeur; };
-enum { R_ECHELLE, R_TISSU, R_OMBRES, R_AO, R_EFFETS, R_LISSER, R_AGRANDIR, R_COMPRESSION, R_TEXTURES_MIO, R_CACHE_CPU, R_BARRIERES, R_DIRECTS, R_EGALITE, R_ZCULL, R_NOMBRE };
+enum { R_ECHELLE, R_TISSU, R_OMBRES, R_AO, R_EFFETS, R_LISSER, R_AGRANDIR, R_COMPRESSION, R_TEXTURES_MIO, R_CACHE_CPU, R_BARRIERES, R_DIRECTS, R_EGALITE, R_ZCULL, R_POSTES, R_NOMBRE };
 extern Reglage reglages[R_NOMBRE];
 extern RenduConfig cfg;
 extern RenduMesures mes;
@@ -30,7 +30,7 @@ extern u64 poste_t[P_NOMBRE], poste_h;
 extern int poste_ici;
 struct Poste {
     int avant;
-    static void Passer(int p) { const u64 h = armGetSystemTick(); poste_t[poste_ici] += h - poste_h, poste_h = h, poste_ici = p; }
+    static void Passer(int p) { if (!reglages[R_POSTES].valeur) return; const u64 h = armGetSystemTick(); poste_t[poste_ici] += h - poste_h, poste_h = h, poste_ici = p; }
     explicit Poste(int p) : avant(poste_ici) { Passer(p); }
     ~Poste() { Passer(avant); }
 };
@@ -52,6 +52,10 @@ void Retirer(u64 a, u64 n);
 void MarquerGpu(u64 a, u64 n, u32 seq);
 u32 EcritPar(u64 a, u64 n);                      // plus récente écriture du GPU dans la plage, 0 si aucune
 void Propre(u64 a, u64 n);                       // le GPU va lire : les écritures du processeur sortent de son cache
+// Pour les shaders qui suivent eux-mêmes un pointeur du jeu : une table donne, par page de 256 Kio, sa place dans une vue de 4 Gio au
+// plus où les blocs placés se suivent. Le format est celui de gcn-recompiler-maxwell.patch.
+struct VueJeu { DkGpuAddr table, vue; u32 taille; };
+const VueJeu& VueDuJeu();
 extern u32 epoque;                                // change dès que l'origine d'une page peut avoir changé
 extern u32 vidage;                                // numéro de l'envoi du jeu : une page se vide une fois par envoi
 extern u32 seq_ecriture, seq_fini;               // numéros d'écriture : le dernier donné, le dernier que le GPU a terminé
@@ -137,6 +141,7 @@ void FermerShaders();
 // ---- dessins
 void OuvrirDessins();
 void Dessiner(const u32* regs, u32 op, const u32* p, u64 base_index, u32 type_index, u32 instances, u32 cb_l_h[8], u32 db_l_h);
+extern u32 calculs_envoi;                        // calculs lancés dans l'envoi en cours
 void Calculer(const u32* regs, const u32* sh, u32 x, u32 y, u32 z);
 void EcritureMeta(u64 a, u64 n);
 void Presenter(u64 adresse);

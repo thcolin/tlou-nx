@@ -18,3 +18,6 @@ void CausePanne(DkQueue q, char* o, size_t n) {
 }
 void Condamner(DkQueue q) { q->m_state = dk::detail::Queue::Error; } // dkQueueDestroy n'attendra plus un GPU qui ne répond pas
 extern "C" int sceKernelIsNeoMode(void) { return 0; } // PS4 de base, demandé par le décodage GNM
+// dkFenceWait passe la file en erreur pendant qu'un autre fil s'en sert, et deko3d s'arrête alors net. Ici : attendre sans y toucher, vérifier à part.
+extern "C" bool AttendreFence(DkFence* f, s32 us) { nvFenceWait(&f->m_internal.m_fence, us); return dkFenceWait(f, 0) == DkResult_Success; }
+bool FileEnErreur(DkQueue q) { return q->isInErrorState() || q->checkError(); }

@@ -19,3 +19,5 @@ La bibliothèque est dans `tools/portage/rendu/`. Elle suit `rendu.h` tel qu'il 
 - Un bloc de 2 Mio est donné au GPU à son premier usage, par `nvMapCreate` et `nvAddressSpaceMapFixed`, et non par un `dkMemBlock`. Pas encore essayé sur une mémoire `AliasCodeData` : le banc d'essai emploie de la mémoire du tas.
 - Un bloc que le GPU doit écrire est demandé à `placer`. Un bloc qu'il ne fait que lire et que rien n'a placé se lit comme des zéros.
 - Les étiquettes de fin sont écrites par le processeur quand le GPU a terminé l'envoi, puis `interruption` est appelée.
+- Les trois arbitrages du 26/12 sont en place : `coeur`, plage jusqu'à `0x1214000000`, pages vidées une fois par envoi du jeu. Le journal donne le coût et le volume vidé, champ `cache`.
+- Après une panne du GPU, la bibliothèque recrée sa file et le jeu continue. L'envoi fautif est perdu, ses étiquettes sont écrites quand même.

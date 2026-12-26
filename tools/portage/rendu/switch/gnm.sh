@@ -7,7 +7,7 @@ f=$G/ps4_gnm_resources.mm
 a=$(grep -n '^} // namespace$' $f | head -1 | cut -d: -f1); b=$(grep -n '^MTLSamplerDescriptor\* MakeSamplerDescriptor' $f | cut -d: -f1)
 c=$(grep -n '^// 3. Registers' $f | cut -d: -f1); d=$(awk -v s="$(grep -n '^void DecodeRenderState(' $f | cut -d: -f1)" 'NR>s && /^}/{print NR; exit}' $f)
 { printf '#include "ps4_gnm_resources.h"\n#include "metal_constantes.h"\n#include <math.h>\n#include <string.h>\n#include <algorithm>\nnamespace ps4gnm {\n'
-  sed -n "$((a+1)),$((b-1))p" $f; sed -n "$((c+2)),${d}p" $f; echo '} // namespace ps4gnm'; } > "$O/gnm.cpp"
+  sed -n "$((a+1)),$((b-1))p" $f; sed -n "$((c+2)),${d}p" $f; sed -n '/^void SetRegDefaults(/,/^}/p' $G/ps4_gnm_draw.mm; echo '} // namespace ps4gnm'; } > "$O/gnm.cpp"
 { echo '#import <Metal/Metal.h>'; echo '#include <cstdio>'; echo 'int main() {'
   grep -oE '\bMTL[A-Z][A-Za-z0-9_]+' "$O/gnm.cpp" | sort -u | while read n; do echo "printf(\"constexpr unsigned $n = %u;\\n\", (unsigned)$n);"; done; echo '}'; } > "$O/k.mm"
 # un nom de type ou de commentaire n'est pas une constante : on retire ce que le compilateur refuse

@@ -25,8 +25,8 @@ void Dire(const char* f, ...) __attribute__((format(printf, 1, 2)));
 void NonGere(const char* f, ...) __attribute__((format(printf, 1, 2)));   // compté, dit une fois
 inline double Ms(u64 t) { return t * 1000.0 / 19200000.0; }
 
-// ---- mémoire du jeu : 8 Gio d'adresses réservées au GPU, où chaque bloc de 2 Mio placé vient à sa place
-constexpr u64 JEU = 0x1000000000ull, JEU_TAILLE = 8ull << 30;
+// ---- mémoire du jeu : 8,3 Gio d'adresses réservées au GPU (la mémoire flexible du jeu finit à 0x1214000000), où chaque bloc de 2 Mio placé vient à sa place
+constexpr u64 JEU = 0x1000000000ull, JEU_TAILLE = 0x214000000ull;
 constexpr u32 BLOC = 21, NBLOCS = JEU_TAILLE >> BLOC;
 struct Placement { u8* cpu; NvMap carte; bool gpu; u32 vers; };      // vers : rang du bloc dans les adresses du GPU, plus un (émulateur)
 extern Placement placements[NBLOCS];
@@ -42,22 +42,29 @@ void Retirer(u64 a, u64 n);
 void MarquerGpu(u64 a, u64 n, u32 seq);
 u32 EcritPar(u64 a, u64 n);                      // plus récente écriture du GPU dans la plage, 0 si aucune
 void Propre(u64 a, u64 n);                       // le GPU va lire : les écritures du processeur sortent de son cache
+extern u32 vidage;                                // numéro de l'envoi du jeu : une page se vide une fois par envoi
 extern u32 seq_ecriture, seq_fini;               // numéros d'écriture : le dernier donné, le dernier que le GPU a terminé
 
 // ---- commandes
 extern DkDevice dev;
 extern DkQueue file_gpu;
 extern DkCmdBuf cmd;                             // de l'envoi en cours
-extern bool file_perdue;
+extern bool file_perdue, pas_a_pas;
+extern std::string etat_lie;                     // ce que le travail en cours lie, décrit en mode travail par travail
+void Decrire(const char* f, ...) __attribute__((format(printf, 1, 2)));
+#define Lie(...) do { if (pas_a_pas) Decrire(__VA_ARGS__); } while (0)
+bool Fautif(bool calcul, u32 a, u32 b);          // a déjà arrêté le GPU : ne se lance plus
 struct Tranche { u8* cpu; DkGpuAddr gpu; u32 at; };
 Tranche Prendre(u32 n, u32 align = 256);         // dans l'anneau, rendu à la fin de l'envoi
 extern DkMemBlock bloc_anneau;
 extern DkGpuAddr gpu_anneau;
 extern u32 taille_anneau;
+void Relever(std::function<void()> f);           // fait par le second fil, avant que l'image soit annoncée affichée
 void Differer(std::function<void()> f);        // fait quand le GPU a fini l'envoi en cours
 void Soumettre();
 void AttendreFin();                              // envoie, et attend tout ce qui est parti
 struct TravailVu { bool calcul; u32 numero, a, b; };
+extern u32 dernier_lot;
 extern TravailVu travail_vu;                     // pour nommer une panne
 void Barriere(bool pleine = false);
 extern u32 seq_barriere;                         // écritures couvertes par la dernière barrière

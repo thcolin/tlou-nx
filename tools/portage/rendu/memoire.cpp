@@ -8,23 +8,36 @@ Placement placements[NBLOCS];
 u32* pages[NBLOCS];
 u32 seq_ecriture = 1, seq_fini, seq_barriere;
 DkGpuAddr gpu_jeu;
-static u8* propres[NBLOCS];                                  // par page : numéro d'image du dernier vidage
+static u32* propres[NBLOCS];                                 // par page : numéro du dernier vidage
+u32 vidage = 1;
 
 bool OuvrirMemoire() {
     const Result r = nvAddressSpaceAlloc(EspaceGpu(dev), true, JEU_TAILLE, &gpu_jeu);
-    if (R_FAILED(r)) Dire("[rendu] 8 Gio d'adresses refusés par le GPU : 0x%x", r);
+    if (R_FAILED(r)) Dire("[rendu] 8,3 Gio d'adresses refusés par le GPU : 0x%x", r);
     return R_SUCCEEDED(r);
 }
-// Ryujinx ne sait pas lire un trou : pour lui, les blocs se suivent et finissent par 64 Mio de rebut. La console lit des zéros dans un trou.
-static u32 serres;
-static NvMap rebuts;
-static void Serrer(u64 b, u64 n) {
-    static u8* m;
-    constexpr u32 R = 32;
-    if (!m && (!(m = (u8*)memalign(1 << BLOC, 1 << BLOC)) || (memset(m, 0, 1 << BLOC), R_FAILED(nvMapCreate(&rebuts, m, 1u << BLOC, 0x20000, NvKind_Pitch, true))))) return Dire("[rendu] rebut refusé");
-    if (serres) for (u32 i = 0; i < R; i++) nvAddressSpaceUnmap(EspaceGpu(dev), gpu_jeu + ((u64)(serres + i) << BLOC));
-    for (u64 i = b; i < b + n; i++) placements[i].vers = ++serres;
-    for (u32 i = 0; i < R; i++) nvAddressSpaceMapFixed(EspaceGpu(dev), nvMapGetHandle(&rebuts), true, NvKind_Pitch, gpu_jeu + ((u64)(serres + i) << BLOC));
+// Banc d'essai : la mémoire du jeu vient d'une seule réserve. Ryujinx recopie un grand tampon comme s'il était d'un seul tenant en
+// mémoire, et ne sait pas lire un trou : pour lui, le GPU voit la réserve entière, dans l'ordre. La console n'en a pas besoin.
+constexpr u32 RESERVE = 450;                                 // blocs de 2 Mio
+static u8* reserve;
+static u32 pris;
+u8* rendu_test_reserver(uint64_t n) {
+    if (!reserve) {
+        static NvMap carte;
+        if (!(reserve = (u8*)memalign(1 << BLOC, (u64)RESERVE << BLOC))) return nullptr;
+        if (emulateur) {
+            Result r = nvMapCreate(&carte, reserve, RESERVE << BLOC, 0x20000, NvKind_Pitch, true);
+            if (R_SUCCEEDED(r)) r = nvAddressSpaceMapFixed(EspaceGpu(dev), nvMapGetHandle(&carte), true, NvKind_Pitch, gpu_jeu);
+            if (R_FAILED(r)) Dire("[rendu] réserve refusée par le GPU : 0x%x", r);
+        }
+    }
+    const u32 k = (u32)((n + (1u << BLOC) - 1) >> BLOC);
+    if (pris + k > RESERVE) return nullptr;
+    u8* m = reserve + ((u64)pris << BLOC);
+    pris += k;
+    memset(m, 0, (u64)k << BLOC);
+    armDCacheFlush(m, (u64)k << BLOC);
+    return m;
 }
 static DkGpuAddr AdresseBloc(u64 b) { return gpu_jeu + ((emulateur ? placements[b].vers - 1 : b) << BLOC); }
 static bool Relier(u64 b) { // un bloc placé par le processeur, vu par le GPU
@@ -39,11 +52,14 @@ static bool Relier(u64 b) { // un bloc placé par le processeur, vu par le GPU
 DkGpuAddr Gpu(u64 a, u32 n, bool ecrit) {
     const u64 b = NumBloc(a), f = NumBloc(a + std::max(n, 1u) - 1);
     if (b >= NBLOCS || f >= NBLOCS) return 0;
-    if (emulateur && !placements[b].vers) return 0;
+    if (emulateur && !placements[b].vers && !ecrit) return 0;
     for (u64 i = b; i <= f; i++) {
-        if (placements[i].gpu || (emulateur && !placements[i].vers)) continue;
-        if (ecrit && cfg.placer && !Cpu(JEU + (i << BLOC))) cfg.placer(JEU + (i << BLOC), 1u << BLOC);
-        if (!Relier(i) && ecrit) return 0;
+        if (placements[i].gpu || (emulateur && !placements[i].vers && !ecrit)) continue;
+        if (ecrit && !Cpu(JEU + (i << BLOC))) {
+            if (cfg.placer) cfg.placer(JEU + (i << BLOC), 1u << BLOC);
+            else if (!cfg.base) if (u8* m = rendu_test_reserver(1 << BLOC)) Placer(JEU + (i << BLOC), 1u << BLOC, m); // banc d'essai
+        }
+        if (!placements[i].gpu && !Relier(i) && ecrit) return 0;
     }
     return AdresseBloc(b) + (a & ((1u << BLOC) - 1));
 }
@@ -54,11 +70,11 @@ bool Contigu(u64 a, u64 n) {
     for (u64 i = b + 1; i <= f; i++) if (Cpu(JEU + (i << BLOC)) != c + ((i - b) << BLOC)) return false;
     return true;
 }
-void Placer(u64 a, u64 n, u8* cpu) { for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].cpu = cpu + (i << BLOC); if (emulateur) { Serrer(NumBloc(a), n >> BLOC); for (u64 i = 0; i < n >> BLOC; i++) Relier(NumBloc(a) + i); } }
+void Placer(u64 a, u64 n, u8* cpu) { for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].cpu = cpu + (i << BLOC); if (emulateur) for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].vers = (u32)((cpu - reserve) >> BLOC) + i + 1, placements[NumBloc(a) + i].gpu = true; }
 void Retirer(u64 a, u64 n) {
     for (u64 b = NumBloc(a), f = NumBloc(a + n - 1); b <= f && f < NBLOCS; b++) {
         Placement& p = placements[b];
-        if (p.gpu) nvAddressSpaceUnmap(EspaceGpu(dev), AdresseBloc(b)), nvMapClose(&p.carte);
+        if (p.gpu && !emulateur) nvAddressSpaceUnmap(EspaceGpu(dev), AdresseBloc(b)), nvMapClose(&p.carte);
         p = {};
         free(pages[b]), pages[b] = nullptr;
     }
@@ -89,15 +105,14 @@ void Propre(u64 a, u64 n) {
     if (!n || reglages[R_CACHE_CPU].valeur != 1) return;
     if (NumBloc(a) >= NBLOCS || NumBloc(a + n - 1) >= NBLOCS) return;
     a = (a & 0xFFFFFFFFFFull) - JEU;
-    const u8 image = (u8)(mes.images % 255 + 1);
     u64 debut = 0, fin = 0;                                  // pages 4 Kio à vider, d'un seul tenant
     const u64 t0 = armGetSystemTick();
     const auto vider = [&] { if (fin > debut) { armDCacheFlush(Cpu(JEU + (debut << 12)), (fin - debut) << 12); mes.octets_vides_kio += (fin - debut) * 4; } debut = fin = 0; };
     for (u64 p = a >> 12, f = (a + n - 1) >> 12; p <= f; p++) {
-        u8*& t = propres[p >> 9];
-        if (!t && !(t = (u8*)calloc(512, 1))) return;
-        if (t[p & 511] == image || !Cpu(JEU + (p << 12))) { vider(); continue; }
-        t[p & 511] = image;
+        u32*& t = propres[p >> 9];
+        if (!t && !(t = (u32*)calloc(512, 4))) return;
+        if (t[p & 511] == vidage || !Cpu(JEU + (p << 12))) { vider(); continue; }
+        t[p & 511] = vidage;
         if (fin != p || !Contigu(JEU + (debut << 12), (p + 1 - debut) << 12)) vider(), debut = p;
         fin = p + 1;
     }

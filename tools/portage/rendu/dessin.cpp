@@ -131,9 +131,10 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
         const u8 sorte = e.places[i].sorte;
         if (sorte == PLACE_PLAT) { Constantes(e.places[i], a); continue; }
         if (!a.n) continue;
-        if (!(ga[i] = Gpu(a.a, a.n, q.ecrit))) { NonGere("tampon hors du jeu, 0x%lx", a.a); a.n = 0; continue; }
+        if (!(ga[i] = Gpu(a.a, a.n, q.ecrit))) { NonGere("tampon hors de la mémoire du jeu, vers 0x%lx", a.a & ~0x1FFFFFull); a.n = 0; continue; }
         if (q.ecrit) { Exiger(a.a, a.n); ecrits.push_back({a.a, a.n}); if (EcritPar(a.a, a.n) > seq_barriere) attendre = true; Propre(a.a, a.n); }
         else LuParGpu(a.a, a.n);
+        Lie("%s tampon %u : 0x%lx, %u octets, pas %u, place %u%s", st == DkStage_Fragment ? "ps" : st == DkStage_Vertex ? "vs" : "cs", i, a.a, a.n, a.pas, sorte, q.ecrit ? ", écrit" : "");
         if (sorte == PLACE_SSBO && i >= 15) base = std::min<DkGpuAddr>(base, ga[i] & ~15ull), haut = std::max(haut, ga[i] + a.n), fenetre = true;
     }
     if (fenetre && haut - base > 1ull << 32) NonGere("tampons à plus de 4 Gio l'un de l'autre");
@@ -173,6 +174,7 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
         bool att = false;
         lecture(&e.images[q.image].v, plat, ti);
         const u32 v = (u32)VueLue(ti, q, &k, &att);
+        Lie("unité %u : type %u, descripteur %u, T# %08x %08x %08x %08x %08x %08x", i, q.type, v, ti[0], ti[1], ti[2], ti[3], ti[4], ti[5]);
         if (att) { // une cible du dessin en cours se relit sans attendre, sauf si elle vient d'être liée
             const u64 a = AdresseImage(ti);
             Surface* s = SurfaceA(a);
@@ -189,6 +191,7 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
         Surface* s = nullptr;
         lecture(&e.images[e.stockage[i]].v, plat, ti);
         hi[i] = dkMakeImageHandle((u32)VueEcrite(ti, &s));
+        Lie("image écrite %u : T# %08x %08x %08x %08x", i, ti[0], ti[1], ti[2], ti[3]);
         if (s) { if (s->seq > seq_barriere) attendre = true; images_ecrites.push_back(s); }
     }
     memcpy(t.cpu, &pousse, sizeof pousse);
@@ -200,6 +203,13 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
     }
     retouches.clear();
     ub[0] = {t.gpu, 512}, ub[1] = {t.gpu + 1024, np}, ub[2] = {t.gpu + 512, 256}, ub[3] = {t.gpu + 768, 256};
+    if (pas_a_pas) {
+        for (u32 i = 0; i < nu; i++) Lie("bloc de constantes %u : 0x%lx, %u", i, (u64)ub[i].addr, ub[i].size);
+        for (u32 i = 0; i < ns; i++) Lie("bloc de données %u : 0x%lx, %u", i, (u64)sb[i].addr, sb[i].size);
+        std::string l = "données aplaties :";
+        for (u32 i = 0; i < std::min(e.r.s.plat_mots, 96u); i++) { char b[12]; snprintf(b, sizeof b, " %08x", plat[i]); l += b; if (i % 16 == 15) { Lie("%s", l.c_str()); l = "   "; } }
+        if (l.size() > 3) Lie("%s", l.c_str());
+    }
     dkCmdBufBindUniformBuffers(cmd, st, 0, ub, nu);
     if (ns) dkCmdBufBindStorageBuffers(cmd, st, 0, sb, ns);
     if (ei.nunites) dkCmdBufBindTextures(cmd, st, 0, h, ei.nunites);
@@ -275,6 +285,11 @@ static bool Etat(const u32* R, const Compile* ps, const u32 cbd[8], u32 dbd, boo
     if (!ref) ref = sz;
     for (u32 i = 0; i < nc; i++) if (!sc[i] || sc[i]->rl != ref->rl) { if (sc[i]) NonGere("cibles de tailles différentes"); else NonGere("trou dans les cibles de couleur"); return false; }
     ech_cible = ref->ech;
+    if (pas_a_pas) {
+        for (u32 i = 0; i < nc; i++) Lie("cible %u : 0x%lx %ux%u format %u couche %u", i, sc[i]->adresse, sc[i]->rl, sc[i]->rh, sc[i]->format, ct[i].base_slice);
+        if (sz) Lie("profondeur : 0x%lx %ux%u format %u couche %u", sz->adresse, sz->rl, sz->rh, sz->format, dt.base_slice);
+        Lie("état : profondeur %08x, mélange %08x, découpe %08x, faces %08x, primitive %u", dc, R[0xA1E0], R[0xA204], R[0xA205], R[0xC242]);
+    }
     u32 kc[12] = {nc, couche, sz ? sz->generation : 0};
     for (u32 i = 0; i < nc; i++) kc[3 + i] = sc[i]->generation;
     cibles_neuves = Change(lie.cle_cible, kc);
@@ -404,6 +419,7 @@ static bool Attributs(const Compile& e, const u32* ud) {
         const DkGpuAddr g = Gpu(ad, nr);
         if (g) LuParGpu(ad, nr); else NonGere("sommets hors de la mémoire placée");
         bx[n] = g ? DkBufExtents{g, nr} : DkBufExtents{rebut.gpu, 256};
+        Lie("sommets %u : 0x%lx, %u octets, pas %u, format %u/%u, décalage %u", n, ad, nr, pas, df, nf, a.decalage);
         n++;
     }
     dkCmdBufBindVtxAttribState(cmd, at, n), dkCmdBufBindVtxBufferState(cmd, bs, n), dkCmdBufBindVtxBuffers(cmd, 0, bx, n);
@@ -422,6 +438,7 @@ static void Champs(const Compile& e) {
         nb = std::max(nb, c.fente + 1u);
     }
     for (u32 i = 0; i < nb; i++) bs[i] = {flux[i].pas, 0}, bx[i] = {flux[i].a, flux[i].n};
+    for (u32 i = 0; i < nb; i++) Lie("flux de sommets %u : 0x%lx côté GPU, %u octets, pas %u", i, (u64)flux[i].a, flux[i].n, flux[i].pas);
     dkCmdBufBindVtxAttribState(cmd, at, e.r.s.nchamps), dkCmdBufBindVtxBufferState(cmd, bs, nb), dkCmdBufBindVtxBuffers(cmd, 0, bx, nb);
 }
 
@@ -456,7 +473,9 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
     const Compile* vs = EtagePour(R, 0);
     Trace("dessin %u vs %08x ps %08x", mes.dessins, vs ? vs->r.i.hash : 0, ps ? ps->r.i.hash : 0);
     if (!vs) return;
+    if (Fautif(false, vs->r.i.hash, ps ? ps->r.i.hash : 0)) return;
     travail_vu = {false, mes.dessins, vs->r.i.hash, ps ? ps->r.i.hash : 0};
+    etat_lie.clear();
     bool peut_tot;
     if (!Etat(R, ps, cbd, dbd, &peut_tot)) return;
     const u32 prim = R[0xC242];
@@ -483,6 +502,7 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
         const DkGpuAddr g = Gpu(a, n * t);
         if (!g) { NonGere("index hors de la mémoire placée"); return; }
         LuParGpu(a, n * t);
+        Lie("indices : 0x%lx, %u de %u octets, base %d, %u instances", a, n, t, (int)R[0xA102], instances);
         if (attendre) Barriere();
         dkCmdBufBindIdxBuffer(cmd, t == 4 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16, g);
         if (!Muet(8, mes.dessins)) dkCmdBufDrawIndexed(cmd, p, n, instances, 0, R[0xA102], 0);
@@ -539,6 +559,8 @@ void ExecuterLot(const std::vector<Travail_*>& l) {
     std::stable_sort(r.begin(), r.end(), [](auto* a, auto* b) { return a->e < b->e; });
     for (size_t i = 0; i < r.size();) {
         const Compile& e = *r[i]->e;
+        if (Fautif(true, e.r.i.hash, 0)) { i++; continue; }
+        dernier_lot = e.r.i.hash;
         size_t f = i;
         u32 groupes = 0;
         DkGpuAddr base = ~0ull, haut = 0;
@@ -555,6 +577,8 @@ void ExecuterLot(const std::vector<Travail_*>& l) {
             for (u32 k = 0; k < 12; k++) if (q.gpu[k]) q.t[k] = (u32)((q.gpu[k] - base) >> 2);
             for (u32 k = 0; k < q.nos; k++) { const Tranche o = Prendre((u32)q.os[k].size() + 16); memcpy(o.cpu, q.os[k].data(), q.os[k].size()); q.t[q.os_de[k]] = o.at / 4; }
             memcpy(t + (j - i) * 96, q.t, 96 * 4);
+            Lie("sommets remis : shader %08x, sortie 0x%lx, %u octets, %u éléments", e.r.i.hash, q.sortie, q.octets, q.elements);
+            for (u32 k = 0; k < 12; k++) if (q.t[k] || q.t[12 + k]) Lie("   tampon %u : début %u, taille %u%s", k, q.t[k], q.t[12 + k], q.gpu[k] ? "" : ", recopié ou absent");
         }
         if (groupes) {
             const u32 nt = ((u32)(f - i) * 384 + 255) & ~255u, ng = (groupes * 4 + 255) & ~255u;
@@ -576,7 +600,9 @@ void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
     Compile* e = EtagePour(R, 2);
     Trace("calcul %u cs %08x", mes.calculs, e ? e->r.i.hash : 0);
     if (!e) return;
+    if (Fautif(true, e->r.i.hash, 0)) return;
     travail_vu = {true, mes.calculs, e->r.i.hash, 0};
+    etat_lie.clear();
     const u64 code = ((u64)sh[0x0C] | (u64)(sh[0x0D] & 0xFF) << 32) << 8;
     const auto image = [&](int k, bool ecrite) -> Surface* { // surface d'une image du shader, sans rien lier
         Aplatir(*e, sh + 0x40, plat, code);
@@ -614,7 +640,8 @@ void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
     }
     default: break;
     }
-    if (e->lot && y == 1 && z == 1 && Remettre(*e, sh, code, x)) return;
+    // Un lot écrit par une fenêtre sur toute la mémoire du jeu : Ryujinx la recopierait entière par-dessus ce que le processeur vient d'écrire.
+    if (e->lot && y == 1 && z == 1 && (!emulateur || Muet(1, 0)) && Remettre(*e, sh, code, x)) return;
     attendre = false;
     ecrits.clear(), images_ecrites.clear();
     liees.clear();
@@ -676,7 +703,9 @@ static void DessinerPlein(const DkImageView& vers, u32 l, u32 h, Surface* s, con
     Oublier();
 }
 void Presenter(u64 adresse) {
-    if (file_perdue) return Soumettre();                        // l'image est abandonnée, ses rappels se font quand même
+    if (file_perdue) Soumettre();                               // répare la file avant de demander un écran
+    if (pas_a_pas) AttendreFin();
+    if (file_perdue) return Soumettre();                        // plus de file : l'image est abandonnée, ses rappels se font quand même
     const u64 debut = armGetSystemTick();
     const int k = dkQueueAcquireImage(file_gpu, chaine);
     attente_ms += Ms(armGetSystemTick() - debut);              // l'écran, pas du travail
@@ -705,6 +734,16 @@ void Presenter(u64 adresse) {
         dkCmdBufClearColor(cmd, 0, 15, f);
         Oublier();
     }
+    const auto poser = [&] {
+        if (!bandeau) return;
+        const Tranche o = Prendre(1280 * haut_bandeau * 4, 512);
+        memcpy(o.cpu, bandeau, 1280 * haut_bandeau * 4);
+        const DkImageRect r{0, 0, 0, 1280, haut_bandeau, 1};
+        const DkCopyBuf d{o.gpu, 0, 0};
+        Barriere(true);
+        dkCmdBufCopyBufferToImage(cmd, &d, &v, &r, 0);
+    };
+    if (haut_bandeau == 720) poser();                          // un écran entier se relève avec son texte, une image sans son bandeau
     if (a_relever) {
         static DkMemBlock b;
         static u8* c;
@@ -715,17 +754,10 @@ void Presenter(u64 adresse) {
         const DkCopyBuf d{g, 0, 0};
         dkCmdBufCopyImageToBuffer(cmd, &v, &r, &d, 0);
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
-        Differer([vers = a_relever] { memcpy(vers, c, 1280 * 720 * 4); });
+        Relever([vers = a_relever] { memcpy(vers, c, 1280 * 720 * 4); });
         a_relever = nullptr;
     }
-    if (bandeau) {
-        const Tranche o = Prendre(1280 * haut_bandeau * 4, 512);
-        memcpy(o.cpu, bandeau, 1280 * haut_bandeau * 4);
-        const DkImageRect r{0, 0, 0, 1280, haut_bandeau, 1};
-        const DkCopyBuf d{o.gpu, 0, 0};
-        Barriere(true);
-        dkCmdBufCopyBufferToImage(cmd, &d, &v, &r, 0);
-    }
+    if (haut_bandeau != 720) poser();
     Soumettre();
     dkQueuePresentImage(file_gpu, chaine, k);
     mortes.clear();

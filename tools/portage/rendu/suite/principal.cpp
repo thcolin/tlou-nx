@@ -28,6 +28,8 @@ u32 __nx_applet_exit_mode = 0;
 }
 extern bool emulateur;
 #define DOSSIER "sdmc:/switch/tlou-suite/"
+#define ESSAI 5
+#define TITRE "TLOU essai 5"
 static u64 t_debut;
 static double Ms(u64 t) { return t * 1000.0 / armGetSystemTickFreq(); }
 static void Dire(const char* f, ...) {
@@ -41,12 +43,31 @@ static void Dire(const char* f, ...) {
     if (g_gow3_log_file) { fprintf(g_gow3_log_file, "[%8.2f] %s\n", Ms(armGetSystemTick() - t_debut) / 1000, b); gow3_log_flush(); }
     mutexUnlock(&m);
 }
+// Une fenêtre du système : elle s'affiche même quand le GPU ne répond plus à l'application.
+static void Montrer(const char* phrase) {
+    Dire("CONCLUSION : %s", phrase);
+    ErrorApplicationConfig c;
+    char l[400];
+    snprintf(l, sizeof l, "%s\n\nTu as bien fait, il n'y a rien à relancer. Le journal est complet.", phrase);
+    if (R_SUCCEEDED(errorApplicationCreate(&c, TITRE " : fini", l))) errorApplicationSetNumber(&c, ESSAI), errorApplicationShow(&c);
+}
 extern "C" {
-alignas(16) u8 __nx_exception_stack[0x4000];
+alignas(16) u8 __nx_exception_stack[0x10000];
 u64 __nx_exception_stack_size = sizeof __nx_exception_stack;
 extern char __start__;
 void __libnx_exception_handler(ThreadExceptionDump* c) {
+    static bool encore;                          // le journal peut être tenu par le fil qui vient de tomber : un fichier à part d'abord
+    if (!encore) {
+        encore = true;
+        if (FILE* f = fopen(DOSSIER "plantage.txt", "w")) {
+            fprintf(f, "erreur 0x%x, pc +0x%lx, lr +0x%lx, adresse 0x%lx, sp 0x%lx\n", c->error_desc, c->pc.x - (u64)&__start__, c->lr.x - (u64)&__start__, c->far.x, c->sp.x);
+            for (u64 fp = c->fp.x, i = 0; fp && i < 24; i++, fp = *(u64*)fp) fprintf(f, "+0x%lx\n", ((u64*)fp)[1] - (u64)&__start__);
+            fclose(f);
+        }
+    }
     Dire("PLANTAGE : erreur 0x%x, pc +0x%lx, lr +0x%lx, adresse 0x%lx", c->error_desc, c->pc.x - (u64)&__start__, c->lr.x - (u64)&__start__, c->far.x);
+    static bool deja;
+    if (!deja) deja = true, Montrer("Le programme s'est arrêté sur une erreur du processeur.");
     if (g_gow3_log_file) fclose(g_gow3_log_file);
     svcExitProcess();
 }
@@ -112,9 +133,8 @@ static bool Charger(const char* chemin) {
             const size_t k = t[2] / 8;
             for (size_t i = 0, j; i < k; i = j) {
                 for (j = i + 1; j < k && b[j] == b[j - 1] + 1; j++) {}
-                u8* m = (u8*)memalign(2 << 20, (j - i) << 21);
+                u8* m = rendu_test_reserver((j - i) << 21);
                 if (!m) { Dire("plus de mémoire pour le jeu"); return false; }
-                memset(m, 0, (j - i) << 21);
                 for (size_t q = i; q < j; q++) bloc_de[b[q]] = m + ((q - i) << 21);
                 rendu_test_placer(b[i] << 21, (u64)(j - i) << 21, m);
                 mio_places += (j - i) * 2;
@@ -141,8 +161,8 @@ static void Poser(const Evenement& e) { // seulement ce qui diffère : écrit pa
 static u32 depart[2];
 static bool EtatInitial() { // registres, constantes et GDS de la capture, par un tampon de commandes à nous
     constexpr u64 A = 0x11F0000000ull;                    // jamais employée par la suite
-    u8* m = (u8*)memalign(2 << 20, 2 << 20);
-    memset(m, 0, 2 << 20);
+    u8* m = rendu_test_reserver(2 << 20);
+    if (!m) return false;
     bloc_de[A >> 21] = m;
     rendu_test_placer(A, 2 << 20, m);
     if (!rendu_test_memoire(A) && !emulateur) return false;
@@ -177,11 +197,10 @@ static bool Continuer() {
     if (armGetSystemTick() - dernier > 3 * armGetSystemTickFreq()) dernier = armGetSystemTick(), nx_clock_tick(nullptr, 0);
     return true;
 }
-static bool bloque;
-static double patience = 60000;                          // ms pour une image
+static bool bloque;                                         // le rendu ne rend plus la main
 struct Bilan { const char* nom; double cpu, gpu, cache, pire, attente; u32 n; };
 // Une fois la suite. `images` : dossier et préfixe des images à garder, ou nul.
-static bool Passer(const char* images, Bilan* b, std::vector<RenduMesures>* detail) {
+static bool Passer(const char* images, int seule, Bilan* b, std::vector<RenduMesures>* detail) {
     int k = 0;
     const u64 dcb = 0x11F0000000ull, ccb = dcb + (1 << 20);
     rendu_graphique(1, &dcb, &depart[0], &ccb, &depart[1]); // chaque tour repart des registres et des constantes de la capture
@@ -198,19 +217,20 @@ static bool Passer(const char* images, Bilan* b, std::vector<RenduMesures>* deta
         }
         case 5: { const RenduCalcul c{(u32)d[0] % 56, (u32)d[1], d[2], (u32)d[3], d[4], (u32)d[5]}; rendu_calcul(&c); break; }
         case 6: {
-            if (images) rendu_test_relever(releve);
+            const bool garder = images && (seule < 0 || seule == k);
+            if (garder) rendu_test_relever(releve);
             en_route++;
             rendu_presenter(d[0], [](void*) {}, [](void*) { en_route--; }, nullptr);
             const u64 t = armGetSystemTick();       // la capture réécrit les tables du jeu en place : une image à la fois
-            while (en_route > 0) { svcSleepThread(200000); if (Ms(armGetSystemTick() - t) > patience) { Dire("image %d : le rendu ne répond plus", k); bloque = true; return false; } }
-            if (rendu_test_perdu()) return false;
+            while (en_route > 0) { svcSleepThread(200000); if (Ms(armGetSystemTick() - t) > (emulateur ? 3600000 : 300000)) { Dire("image %d : le rendu ne répond plus", k); bloque = true; return false; } }
+            if (rendu_test_mort()) return false;
             if (b) b->attente += Ms(armGetSystemTick() - t);
             rendu_attendre();
             RenduMesures m;
             rendu_mesures(&m);
             if (detail) detail->push_back(m), Dire("image %d passée", k);
             if (b && m.images) b->cpu += m.cpu_ms, b->gpu += m.gpu_ms, b->cache += m.cache_ms, b->pire = std::max(b->pire, m.gpu_ms), b->n++;
-            if (images) { char n[160]; snprintf(n, sizeof n, "%s_%02d.bmp", images, k); Ecrire(n, releve); }
+            if (garder) { char n[160]; snprintf(n, sizeof n, "%s_%02d.bmp", images, k); Ecrire(n, releve); }
             k++;
             if (!Continuer()) return false;
             break;
@@ -221,10 +241,8 @@ static bool Passer(const char* images, Bilan* b, std::vector<RenduMesures>* deta
     return true;
 }
 struct Essai { const char *nom, *cle; int valeur; const char* cle2; int valeur2; };
-// Le dernier est peut-être refusé par le système : les autres sont alors déjà dans le journal.
 static const Essai essais[] = {
     {"réglage par défaut : 960x540, tissu, variante 8", nullptr, 0, nullptr, 0},
-    {"cache jamais vidé", "cache_cpu", 0, nullptr, 0},
     {"tissu figé", "tissu", 0, nullptr, 0},
     {"tissu une image sur deux", "tissu", 2, nullptr, 0},
     {"avec occlusion ambiante", "ao", 1, nullptr, 0},
@@ -232,15 +250,14 @@ static const Essai essais[] = {
     {"ombres pleines", "ombres", 1, nullptr, 0},
     {"1280x720", "echelle", 1000, nullptr, 0},
     {"textures : 160 Mio au plus", "textures_mio", 160, nullptr, 0},
-    {"cache vidé d'un bloc par le noyau", "cache_cpu", 2, nullptr, 0},
 };
-static int Defaut(const char* c) { return !strcmp(c, "cache_cpu") || !strcmp(c, "tissu") ? 1 : !strcmp(c, "echelle") ? 750 : !strcmp(c, "textures_mio") ? 220 : 0; }
+static int Defaut(const char* c) { return !strcmp(c, "tissu") ? 1 : !strcmp(c, "echelle") ? 750 : !strcmp(c, "textures_mio") ? 220 : 0; }
 
 int main(int, char**) {
     t_debut = armGetSystemTick();
     mkdir("sdmc:/switch", 0777), mkdir("sdmc:/switch/tlou-suite", 0777), mkdir("sdmc:/switch/tlou-suite/images", 0777);
-    const bool pas = access(DOSSIER "panne.txt", F_OK) == 0; // le lancement d'avant a fini en panne : travail par travail
-    g_gow3_log_file = fopen(pas ? DOSSIER "journal-pas.txt" : DOSSIER "journal.txt", "w");
+    g_gow3_log_file = fopen(DOSSIER "journal-essai5.txt", "w");
+    remove(DOSSIER "panne.txt");
     memset(&g_settings, 0, sizeof g_settings);
     g_settings.cpu_mhz = 1785, g_settings.gpu_mhz = 768, g_settings.mem_mhz = 1600, g_settings.clock_mode = GOW3_CLOCK_PROJECT;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -248,32 +265,47 @@ int main(int, char**) {
     appletSetAutoSleepDisabled(true), appletSetMediaPlaybackState(true);
     u32 seuls = ~0u;
     if (FILE* f = fopen(DOSSIER "emulateur.txt", "r")) { emulateur = true; if (fscanf(f, "%x", &seuls) != 1) seuls = ~0u; fclose(f); }
+    if (!emulateur && appletGetAppletType() != AppletType_Application) { // 2 Gio à prendre : l'album n'en donne que 0,4
+        Montrer("Pas assez de mémoire : ouvre le menu homebrew en gardant R appuyé pendant le lancement d'un jeu, puis lance " TITRE ".");
+        return 0;
+    }
     nx_clock_tick(nullptr, 0);
     rendu_pack = DOSSIER "shaders.rnd";
-    const RenduConfig c{nullptr, nullptr, nullptr, [](u32) {}, [](const char* l) { Dire("%s", l); }};
+    const RenduConfig c{nullptr, nullptr, nullptr, [](u32) {}, [](const char* l) { Dire("%s", l); }, 1};
     int r = rendu_init(&c);
     Dire("rendu_init : %d", r);
-    if (pas) remove(DOSSIER "panne.txt"), rendu_test_pas(true), seuls = 0, patience = 600000, Dire("mode travail par travail");
     bool ok = !r && (releve = (u8*)malloc(1280 * 720 * 4));
     const u64 a = armGetSystemTick();
     Bandeau("Chargement", "Ne touche à rien : TERMINÉ s'affichera à la fin.", 0);
     if (ok) ok = Charger(DOSSIER "suite.tls");
     Bilan bilans[std::size(essais)] = {};
+    u32 en_panne = 0, fautifs = 0;
     if (ok) {
         u32 images = 0;
         size_t pages = 0;
         for (auto& e : evs) { images += e.type == 6; pages += e.pages.size(); }
         Dire("suite chargée en %.1f s : %u images, %zu appels, %zu pages, %lu Mio de mémoire du jeu placés", Ms(armGetSystemTick() - a) / 1000, images, evs.size(), pages, mio_places);
         ok = EtatInitial();
+        const bool memoire = ok;
         std::vector<RenduMesures> d;
         Bandeau("Premier passage", "Ne touche à rien : TERMINÉ s'affichera à la fin.", 0.05f);
-        ok = ok && Passer(DOSSIER "images/premier", nullptr, &d);
+        ok = ok && Passer(DOSSIER "images/premier", -1, nullptr, &d);
+        en_panne = rendu_test_pannes();
         for (size_t i = 0; i < d.size(); i++) {
             const RenduMesures& m = d[i];
             Dire("image %zu : processeur %.1f ms (textures %.1f, cache %.1f sur %u Kio), GPU %.1f ms ; %u dessins, %u calculs, %u lots, sommets %u remis %u lancés ; %u barrières, %u trous, %u envois, %u copies de tables ; textures %u neuves %u changées %u sorties %u réduites ; %u shaders absents",
                  i, m.cpu_ms, m.textures_ms, m.cache_ms, m.octets_vides_kio, m.gpu_ms, m.dessins, m.calculs, m.lots, m.sommets_remis, m.sommets_lances, m.barrieres, m.trous, m.envois, m.copies_tables, m.textures_neuves, m.textures_changees, m.textures_sorties, m.textures_reduites, m.shaders_absents);
         }
         if (!d.empty()) { const RenduMesures& m = d.back(); Dire("MÉMOIRE du rendu : anneau %u, textures %u, surfaces %u, code %u, divers %u, écran %u : %u Mio", m.mio[0], m.mio[1], m.mio[2], m.mio[3], m.mio[4], m.mio[5], m.mio[0] + m.mio[1] + m.mio[2] + m.mio[3] + m.mio[4] + m.mio[5]); }
+        if (memoire && en_panne && !bloque && !rendu_test_mort()) { // un second passage, travail par travail, nomme les fautifs ; ils ne se lancent plus ensuite
+            Dire("%u pannes au premier passage : second passage, travail par travail", en_panne);
+            Bandeau("Le GPU s'est arrêté : recherche du travail fautif", "Ne touche à rien, c'est prévu. TERMINÉ s'affichera à la fin.", 0.08f);
+            rendu_test_pas(true);
+            ok = Passer(DOSSIER "images/pas", -1, nullptr, nullptr);
+            rendu_attendre(), rendu_test_pas(false);
+            fautifs = rendu_test_pannes() - en_panne;
+            Dire("%u travaux fautifs, écartés pour la suite", fautifs);
+        }
         const int tours = emulateur ? 1 : 6;
         for (size_t e = 0; ok && e < std::size(essais); e++) {
             if (!(seuls >> e & 1)) continue;
@@ -282,13 +314,13 @@ int main(int, char**) {
             snprintf(l1, sizeof l1, "Essai %zu sur %zu : %s", e + 1, std::size(essais), x.nom);
             Bandeau(l1, "Ne touche à rien : TERMINÉ s'affichera à la fin.", (e + 1.f) / (std::size(essais) + 1));
             if (x.cle) rendu_regler(x.cle, x.valeur);
-            ok = Passer(nullptr, nullptr, nullptr);     // les surfaces se remplissent
+            ok = Passer(nullptr, -1, nullptr, nullptr); // les surfaces se remplissent
             if (!ok) break;
             char n[96];
             snprintf(n, sizeof n, DOSSIER "images/essai%02zu", e + 1);
-            if (emulateur) ok = Passer(n, nullptr, nullptr);
+            ok = Passer(n, emulateur ? -1 : 5, nullptr, nullptr);
             Bilan& b = bilans[e];
-            for (int t = 0; ok && t < tours; t++) ok = Passer(nullptr, &b, nullptr);
+            for (int t = 0; ok && t < tours; t++) ok = Passer(nullptr, -1, &b, nullptr);
             b.nom = x.nom;
             if (b.n) b.cpu /= b.n, b.gpu /= b.n, b.cache /= b.n;
             RenduMesures m;
@@ -297,23 +329,31 @@ int main(int, char**) {
             if (x.cle) rendu_regler(x.cle, Defaut(x.cle));
         }
     }
+    char fin[300];
+    const u32 pannes = r ? 0 : rendu_test_pannes();
+    if (r) snprintf(fin, sizeof fin, "Le rendu n'a pas démarré (%d).", r);
+    else if (bloque || rendu_test_mort()) snprintf(fin, sizeof fin, "Le GPU s'est arrêté %u fois et n'a pas repris.", pannes);
+    else if (!ok) snprintf(fin, sizeof fin, evs.empty() ? "Le fichier suite.tls manque ou est abîmé." : "Arrêté avant la fin, %u pannes du GPU.", pannes);
+    else if (pannes) snprintf(fin, sizeof fin, "Allé au bout. Le GPU s'est arrêté %u fois, %u travaux fautifs trouvés.", pannes, fautifs);
+    else snprintf(fin, sizeof fin, "Tout est passé, sans aucune panne du GPU.");
+    if (r || bloque || rendu_test_mort()) { Montrer(fin); if (g_gow3_log_file) fclose(g_gow3_log_file); svcExitProcess(); }
     Dire(ok ? "TERMINÉ" : "ARRÊTÉ AVANT LA FIN");
-    if (rendu_test_perdu() || bloque) { // le GPU ne répond plus : rien ne peut plus s'afficher, l'application se ferme
-        if (!pas) { if (FILE* f = fopen(DOSSIER "panne.txt", "w")) fclose(f); Dire("PANNE : relancer une fois, le prochain lancement désignera le travail fautif"); }
-        if (g_gow3_log_file) fclose(g_gow3_log_file);
-        svcExitProcess();
-    }
+    Dire("CONCLUSION : %s", fin);
     Rectangle(0, 0, 1280, 720, NOIR);
-    Rectangle(0, 0, 1280, 150, ok ? 0xFF207020 : 0xFF204080);
-    if (ok) Texte(104, 48, 6, BLANC, "TERMINÉ, appuie sur +"); else Texte(56, 48, 6, BLANC, "ARRÊTÉ, appuie sur +");
-    Texte(60, 180, 2, GRIS, "ms par image                                       GPU   processeur");
+    Rectangle(0, 0, 1280, 120, ok ? 0xFF207020 : 0xFF204080);
+    if (ok) Texte(104, 36, 6, BLANC, "TERMINÉ, appuie sur +"); else Texte(56, 36, 6, BLANC, "ARRÊTÉ, appuie sur +");
+    Texte(60, 136, 2, BLANC, "%s", fin);
+    Texte(60, 158, 2, GRIS, TITRE " : tu as bien fait, il n'y a rien à relancer.");
+    Texte(60, 190, 2, GRIS, "ms par image                                       GPU   processeur");
     for (size_t e = 0; e < std::size(essais); e++) if (bilans[e].n) { Texte(60, 220 + e * 32, 2, BLANC, "%2zu", e + 1); char s[200]; snprintf(s, sizeof s, "%s", essais[e].nom); Texte(110, 220 + e * 32, 2, BLANC, "%s", s); Texte(860, 220 + e * 32, 2, VERT, "%6.1f   %6.1f", bilans[e].gpu, bilans[e].cpu); }
     if (!r) {
         rendu_test_bandeau(toile, 720);
         for (int i = 0; !emulateur || i < 3; i++) {
+            if (!i) rendu_test_relever(releve);
             en_route++;
             rendu_presenter(0, [](void*) {}, [](void*) { en_route--; }, nullptr);
             rendu_attendre();
+            if (!i) Ecrire(DOSSIER "images/fin.bmp", releve);
             svcSleepThread(16000000);
             if (!Continuer()) break;
         }

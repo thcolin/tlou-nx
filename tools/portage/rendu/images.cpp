@@ -25,7 +25,7 @@ static bool Loger(int usage, u32 n, Zone* z) {
     const u32 t = std::max<u32>(n, usage == U_TEXTURES ? 16 << 20 : 4 << 20);
     u8* c;
     DkGpuAddr g;
-    DkMemBlock b = Allouer(usage, t, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, &c, &g);
+    DkMemBlock b = Allouer(usage, t, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image | (emulateur ? DkMemBlockFlags_CpuUncached : 0), &c, &g);
     if (!b) return false;
     size_t i = 0;
     while (i < tas.size() && tas[i].bloc) i++;
@@ -188,14 +188,22 @@ static bool Envoyer(Texture& t, const ps4gnm::ImageDesc& im, const ps4gnm::Surfa
     for (u32 m = t.saut; m < im.num_levels; m++) {
         const u32 w = std::max(1u, im.width >> m), h = std::max(1u, im.height >> m), bx = (w + bw - 1) / bw, by = (h + bw - 1) / bw, nz = vol ? std::max(1u, im.depth >> m) : im.num_layers;
         const ps4gnm::MipLayout& ml = sl.mips[m];
-        for (u32 z = 0; z < nz; z++) { // tranche par tranche : l'anneau reste petit
-            const Tranche o = Prendre(bx * by * bpe, 512);
-            for (u32 y = 0; y < by; y++) memcpy(o.cpu + y * bx * bpe, &lin[ml.offset + ((u64)z * ml.height + y) * ml.pitch * bpe], bx * bpe);
+        if (emulateur && vol && im.num_levels == 1 && !(bx * bpe & 63)) { // Ryujinx ne copie pas dans une image 3D : le processeur l'écrit, tranche par tranche
+            u8* d = (u8*)dkMemBlockGetCpuAddr(tas[t.zone.tas].bloc) + t.zone.at;
+            const u32 lo = bx * bpe, gobs = lo / 64;
+            for (u32 z = 0; z < nz; z++) for (u32 y = 0; y < by; y++) for (u32 x = 0; x < lo; x++)
+                d[((z * ((by + 7) / 8) + y / 8) * gobs + x / 64) * 512 + ((x & 32) << 3 | (y & 6) << 5 | (x & 16) << 1 | (y & 1) << 4 | (x & 15))] = lin[ml.offset + ((u64)z * ml.height + y) * ml.pitch * bpe + x];
+            continue;
+        }
+        const u32 pas = vol ? nz : 1;                        // un réseau part couche par couche : l'anneau reste petit
+        for (u32 z = 0; z < nz; z += pas) {
+            const Tranche o = Prendre(bx * by * bpe * pas, 512);
+            for (u32 k = 0; k < pas; k++) for (u32 y = 0; y < by; y++) memcpy(o.cpu + (k * by + y) * bx * bpe, &lin[ml.offset + ((u64)(z + k) * ml.height + y) * ml.pitch * bpe], bx * bpe);
             DkImageView v;
             dkImageViewDefaults(&v, &t.image);
             v.mipLevelOffset = m - t.saut, v.mipLevelCount = 1;
             const DkCopyBuf s{o.gpu, 0, 0};
-            const DkImageRect r{0, 0, z, w, h, 1};
+            const DkImageRect r{0, 0, z, w, h, pas};
             if (!Muet(16, mes.textures_neuves)) dkCmdBufCopyBufferToImage(cmd, &s, &v, &r, 0);
         }
     }
@@ -244,6 +252,7 @@ static Texture* TextureDe(const ps4gnm::ImageDesc& im) {
     dkImageInitialize(&t->image, &la, tas[t->zone.tas].bloc, t->zone.at);
     t->adresse = im.address, t->octets = sl.total_size, t->empreinte = e, t->verifie = t->derniere = image, t->generation = ++generation, t->niveaux = im.num_levels;
     octets_textures += t->zone.n;
+    Trace("texture %lx %ux%u saut %u format %u tas %d +%x %x", im.address, im.width, im.height, t->saut, f, t->zone.tas, t->zone.at, t->zone.n);
     mes.textures_neuves++;
     Envoyer(*t, im, sd, sl);
     return t.get();

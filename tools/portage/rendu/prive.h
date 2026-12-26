@@ -20,15 +20,19 @@ void rendu_mesures(RenduMesures *m);
 /* Noms : echelle (en millièmes), tissu, ombres, ao, effets, lisser, agrandir (0 bilinéaire, 1 bicubique, 2 suivi d'arêtes),
  * compression, textures_mio, cache_cpu. Prend effet à l'image suivante ; faux si le nom est inconnu. */
 bool rendu_regler(const char *nom, int valeur);
+/* Banc d'essai : mémoire à zéro pour la mémoire du jeu, 900 Mio en tout, par blocs de 2 Mio. */
+uint8_t *rendu_test_reserver(uint64_t taille);
 /* Banc d'essai : place une plage du jeu à une autre adresse du processeur que `base + adresse`. */
 void rendu_test_placer(uint64_t adresse, uint64_t taille, void *memoire);
 /* Relève l'image affichée au prochain rendu_presenter : 1280x720 RGBA dans `vers`. */
 void rendu_test_relever(uint8_t *vers);
 /* Un bandeau RGBA de 1280 de large par-dessus l'image, nul pour l'enlever. */
 void rendu_test_bandeau(const uint32_t *pixels, uint32_t hauteur);
-/* Mise au point : un envoi attendu par travail, panne du GPU constatée, contrôle de la mémoire partagée sur 2 Mio libres. */
+/* Mise au point. Après une panne du GPU, la file est recréée et le jeu continue ; en mode travail par travail, le travail fautif est
+ * nommé avec tout ce qu'il liait, et ne se lance plus. Nombre de pannes ; plus aucune file ; contrôle de la mémoire partagée sur 2 Mio libres. */
 void rendu_test_pas(bool oui);
-bool rendu_test_perdu(void);
+uint32_t rendu_test_pannes(void);
+bool rendu_test_mort(void);
 bool rendu_test_memoire(uint64_t adresse);
 extern const char *rendu_pack, *rendu_repli;     // chemins : shaders compilés d'avance, shaders compilés sur place
 #ifdef __cplusplus

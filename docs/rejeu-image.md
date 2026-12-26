@@ -48,3 +48,17 @@ La console était en portable sur batterie : `sys-clk` 2 y limite le GPU de la V
 - Les mèches d'Ellie sont corrigées : les tampons du tissu n'étaient pas marqués `coherent`. L'écart au calcul du Mac tombe à 0,006.
 - Dans la variante la plus légère, les sommets animés prennent encore 27 ms sur 62 à Boston, et 15 sur 60 à l'université. C'est le prochain gain à chercher.
 - Un tableau que le GPU calcule est relu par le processeur dans la même image, pour 93 étages de shaders à l'université et 166 à Boston. Le portage devra attendre ou recalculer ces valeurs.
+
+## Variantes du 2026-12-26, en portable branché
+
+Même programme, console en portable, branchée en USB. Temps du GPU en ms par image, processeur à 7 à 9 ms.
+
+| Variante | Université | Boston |
+|---|---|---|
+| Shaders corrigés, image intacte, 768 MHz | 75 | 64 |
+| Tous les leviers, 960x540, 768 MHz | 41 | 43 |
+| Tous les leviers et surfaces comprimées, 921 MHz | 36 | 37 |
+
+- `sys-clk` accorde aussi 921 MHz avec le chargeur utilisé.
+- Objectif : 30 fps en portable branché en USB, en 960x540 avec effets réduits. Limite : 33 ms.
+- Les sommets animés prennent 17,5 ms sur 43 à Boston et 9,4 sur 41 à l'université, à 768 MHz. Divisés par deux, on arriverait à 34 et 36 ms.

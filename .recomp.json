@@ -1,0 +1,35 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "The Last of Us Remastered",
+  "wikidata": "Q19057897",
+  "system": "PS4",
+  "type": "recomp",
+  "project": "tlou-nx",
+  "status": "exploring",
+  "targets": [
+    "Switch"
+  ],
+  "original": {
+    "region": "Europe",
+    "revision": "1.11",
+    "serial": "CUSA00556"
+  },
+  "toolchain": [
+    "x64recomp",
+    "PS4Recomp"
+  ],
+  "approach": "Feasibility study: the game's own calls and frames, recorded on a Mac, timed and drawn again on the Switch before any port",
+  "maintainers": [
+    {
+      "name": "thcolin",
+      "link": "https://github.com/thcolin"
+    }
+  ],
+  "links": [
+    {
+      "label": "OlympusPort, God of War III Remastered on Switch, whose translator the study uses",
+      "url": "https://github.com/KaueSantosOFC/OlympusPort"
+    }
+  ],
+  "notes": "Nothing plays yet. On the console: 35 to 65 ms of game code per frame, a frame drawn in 23 to 27 ms in 960x540 with lighter rendering; memory still about 160 MiB over the budget. Next: start the engine up to the title screen. The PS3 version was studied first and set aside."
+}

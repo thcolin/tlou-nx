@@ -196,7 +196,7 @@ struct Reste4 {
 // Où lit chaque tampon : constantes du jeu recopiées après les données aplaties, petits tampons à index calculé en UBO,
 // flux de sommets en attributs, le reste en SSBO, avec un décalage en mots quand la base n'est pas alignée.
 // Au-delà de l'unité 14, un SSBO se lit dans la mémoire du jeu entière.
-static void Tampons(Etage& e, std::string& s) {
+static void Tampons(Etage& e, std::string& s, bool grouper) {
     struct Nom { std::string nom; int n; bool flottant; };
     std::vector<Nom> noms;
     std::map<std::string, std::string> defs;
@@ -270,6 +270,27 @@ static void Tampons(Etage& e, std::string& s) {
         } else if (cpu && !v.invocation && e.taille_max[n] && e.taille_max[n] <= 65536 - 256 && fente_ubo < fin_ubo) p = {PLACE_UBO, (uint8_t)fente_ubo++, 0, 0, 0};
     }
 
+    if (grouper) for (auto& q : noms) { // tout par la mémoire du jeu, sauf les constantes ; les vec4 d'un bloc à part, aligné sur 16
+        Place& p = e.places[q.n];
+        if (p.sorte != PLACE_PLAT) p = {};
+        const std::string acces = q.nom + ".data[";
+        if (p.sorte || e.buf[q.n].is_written || e.buf[q.n].type != GCN_BUFFER_GUEST) continue;
+        std::string t = s;
+        bool tous = false;
+        for (size_t i = 0; (i = t.find("uvec4(" + acces, i)) != std::string::npos;) {
+            const size_t f = Ferme(t, i + 6, '(', ')');
+            std::string idx[4];
+            size_t k = i + 6;
+            for (int c = 0; c < 4 && t.compare(k, acces.size(), acces) == 0; c++) { const size_t z = Ferme(t, k + acces.size(), '[', ']'); idx[c] = SansBorne(t.substr(k + acces.size(), z - k - acces.size())); k = z + 3; }
+            tous = true;
+            for (int c = 1; c < 4; c++) tous &= idx[c] == "(" + idx[0] + " + " + std::to_string(c) + "u)";
+            if (!tous) break;
+            t.replace(i, f + 1 - i, "aligne.d[(" + idx[0] + " + lot.t[J + " + std::to_string(q.n >> 2) + "u]." + "xyzw"[q.n & 3] + ") >> 2u]");
+        }
+        if (!tous || t.find(acces) != std::string::npos) continue;
+        s = t;
+        p.sorte = PLACE_ALIGNE;
+    }
     std::string blocs;
     bool bases = false, plat = false, plans = false, global[2][2] = {}; // [flottant][écrit par l'étage]
     static const char* const noms_jeu[2][2] = {{"jeu_u", "jeu_ue"}, {"jeu_f", "jeu_fe"}};
@@ -277,12 +298,12 @@ static void Tampons(Etage& e, std::string& s) {
         const uint32_t type = e.buf[q.n].type;
         const Place p = e.places[q.n];
         const bool u = type == GCN_BUFFER_FLATBUF || p.sorte == PLACE_PLAT, c = type == GCN_BUFFER_CLIP_PLANES;
-        const bool g = !u && !c && !p.sorte && q.n >= 15, ecrit = e.buf[q.n].is_written;
+        const bool g = !u && !c && !p.sorte && (grouper || q.n >= 15), ecrit = e.buf[q.n].is_written;
         if (u || c || g || p.sorte) {
             const size_t acc = s.find("} " + q.nom + ";\n"), d = s.rfind("layout(binding = ", acc);
             s.erase(d, acc + q.nom.size() + 4 - d);
         }
-        const std::string base = "bases.b[" + std::to_string(q.n >> 2) + "u]." + "xyzw"[q.n & 3], acces = q.nom + ".data[";
+        const std::string base = std::string(grouper ? "lot.t[J + " : "bases.b[") + std::to_string(q.n >> 2) + "u]." + "xyzw"[q.n & 3], acces = q.nom + ".data[";
         for (size_t i = 0; (i = s.find(acces, i)) != std::string::npos;) {
             const size_t x = i + acces.size(), y = Ferme(s, x, '[', ']');
             const std::string idx = s.substr(x, y - x), nu = SansBorne(idx);
@@ -294,8 +315,8 @@ static void Tampons(Etage& e, std::string& s) {
                     if (k.composantes > 1) neuf += std::string(".") + "xyzw"[l.add - k.decalage / 4];
                 }
             } else if (u || c || p.sorte == PLACE_UBO) {
-                const std::string bloc = c ? "plans.d" : u ? "plat.d" : "ubo" + std::to_string(p.fente) + ".d";
-                if (u && l.ok && !l.sym) { const uint32_t k = l.add + p.debut; neuf = bloc + "[" + std::to_string(k >> 2) + "u]." + "xyzw"[k & 3]; }
+                const std::string bloc = c ? "plans.d" : u ? (grouper ? "lot.t" : "plat.d") : "ubo" + std::to_string(p.fente) + ".d";
+                if (u && l.ok && !l.sym) { const uint32_t k = l.add + p.debut; neuf = bloc + (grouper ? "[J + " : "[") + std::to_string((k >> 2) + (grouper ? 6 : 0)) + "u]." + "xyzw"[k & 3]; }
                 else {
                     std::string k = "(" + nu + ")";
                     if (p.sorte == PLACE_PLAT) k = "(min" + ("(" + nu) + ", " + std::to_string(p.mots - 1) + "u) + " + std::to_string(p.debut) + "u)";
@@ -303,7 +324,7 @@ static void Tampons(Etage& e, std::string& s) {
                     const bool decale = p.sorte == PLACE_UBO && e.decales256 >> std::min(q.n, 31) & 1;
                     const int r = decale ? -1 : Reste4{defs, nu, 0, 0}.Tout();
                     // une composante calculée demande le correctif de olympus-uam.patch, UAM lit sinon toujours x
-                    neuf = bloc + "[" + k + " >> 2u]" + (r >= 0 ? std::string(".") + "xyzw"[r] : "[" + k + " & 3u]");
+                    neuf = bloc + (grouper ? "[J + 6u + (" : "[(") + k + " >> 2u)]" + (r >= 0 ? std::string(".") + "xyzw"[r] : "[" + k + " & 3u]");
                 }
                 if (q.flottant) neuf = "uintBitsToFloat(" + neuf + ")";
             } else if (g) neuf = std::string(noms_jeu[q.flottant][ecrit]) + ".data[(" + idx + ") + " + base + "]", bases = true;
@@ -316,9 +337,10 @@ static void Tampons(Etage& e, std::string& s) {
         if (g) e.decales |= 1u << 31, global[q.flottant][ecrit] = true;
     }
     e.bases = bases;
-    if (plat) blocs += "layout(binding = 1, std140) uniform Plat { uvec4 d[" + std::to_string(e.plat_mots / 4) + "]; } plat;\n";
+    if (grouper) blocs += "layout(binding = 1, std140) uniform Lot { uvec4 t[4096]; } lot;\nlayout(binding = 2, std140) uniform Repartition { uvec4 g[4096]; } repartition;\nlayout(binding = 14, std430) readonly buffer Aligne { uvec4 d[]; } aligne;\nuint J, premier;\n";
+    else if (plat) blocs += "layout(binding = 1, std140) uniform Plat { uvec4 d[" + std::to_string(e.plat_mots / 4) + "]; } plat;\n";
     if (plans) blocs += "layout(binding = 2, std140) uniform Plans { uvec4 d[6]; } plans;\n";
-    if (bases) blocs += "layout(binding = 3, std140) uniform Bases { uvec4 b[14]; } bases;\n";
+    if (bases && !grouper) blocs += "layout(binding = 3, std140) uniform Bases { uvec4 b[14]; } bases;\n";
     for (auto& p : e.places) if (p.sorte == PLACE_UBO) { const std::string k = std::to_string(p.fente); blocs += "layout(binding = " + k + ", std140) uniform Ubo" + k + " { uvec4 d[4096]; } ubo" + k + ";\n"; }
     for (auto& k : e.champs) blocs += "layout(location = " + std::to_string(k.lieu) + ") in " + (k.composantes == 1 ? (k.entier ? "uint" : "float") : std::string(k.entier ? "uvec" : "vec") + std::to_string(k.composantes)) + " flux" + std::to_string(k.lieu) + ";\n";
     // Ce que l'étage écrit se relit par-dessus une barrière : sans « coherent », UAM le lirait dans le cache L1, qui ne la voit pas.
@@ -348,7 +370,8 @@ static void OmbreSansGradient(std::string& s) {
 // Rendu interne réduit : les surfaces réductibles font `k` fois leur taille, le shader garde ses coordonnées d'origine.
 static void Reduire(Etage& e, std::string& s, float k) {
     e.img_plein.resize(e.img.size()), e.img_reduit.resize(e.img.size());
-    const std::string q = std::to_string(k), inv = std::to_string(1 / k);
+    // le demi-texel absorbe l'arrondi : sans lui, un texel sur trois se lisait chez son voisin
+    const std::string q = std::to_string(k), inv = "(1.0 / " + q + ")";
     for (size_t u = 0; u < e.unites.size(); u++) {
         const int i = e.unites[u].image;
         if (!e.img_reduit[i]) continue;
@@ -357,7 +380,7 @@ static void Reduire(Etage& e, std::string& s, float k) {
         for (size_t d = 0; (d = s.find(f, d)) != std::string::npos;) {
             const size_t a = d + f.size(), p = s.find('(', a), z = Ferme(s, p + 1, '(', ')');
             if (s.compare(a, 6, "ivec2(")) { e.erreur = "texelFetch sans ivec2"; return; }
-            const std::string x = "ivec2(vec2(" + s.substr(a, z + 1 - a) + ") * " + q + ")";
+            const std::string x = "ivec2((vec2(" + s.substr(a, z + 1 - a) + ") + 0.5) * " + q + ")";
             s.replace(a, z + 1 - a, x);
             d = a;
         }
@@ -372,7 +395,24 @@ static void Reduire(Etage& e, std::string& s, float k) {
     }
 }
 
-bool VersGlsl(Etage& e, float echelle) try {
+// Un seul calcul pour tous les travaux d'un même programme : chaque groupe de 32 invocations lit son travail (adresses,
+// tailles, constantes) et son premier élément dans une table remplie par le processeur.
+static void Grouper(Etage& e, std::string& s) {
+    static const std::string local = "layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;", inv = "(gl_WorkGroupID.x * 1024u) + gl_LocalInvocationID.x";
+    const size_t l = s.find(local), i = s.find(inv);
+    e.groupable = false;
+    if (l == std::string::npos || i == std::string::npos || s.find("shared ") != std::string::npos || !e.unites.empty() || !e.stockage.empty() || e.buf.size() > 12 || e.plat_mots > 72) return;
+    s.replace(i, inv.size(), "premier + gl_LocalInvocationID.x");
+    if (s.find("gl_WorkGroupID", 0) != std::string::npos || s.find("gl_GlobalInvocationID") != std::string::npos) return;
+    s.replace(s.find(local), local.size(), "layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;");
+    Tout(s, "push_data.buf_sizes[", "lot.t[J + 3u + ");
+    const size_t d = s.find("layout(binding = 0, std140) uniform AuxData");
+    if (d != std::string::npos) s.erase(d, s.find("push_data;", d) + 10 - d);
+    s.insert(s.find("void main()\n{\n") + 14, "    uint lu = repartition.g[gl_WorkGroupID.x >> 2u][gl_WorkGroupID.x & 3u];\n    J = (lu >> 16u) * 24u;\n    premier = (lu & 65535u) * 32u;\n");
+    e.groupable = true;
+}
+
+bool VersGlsl(Etage& e, float echelle, bool grouper) try {
     e.unites.clear(), e.stockage.clear(), e.types.clear(), e.entiers.clear(), e.erreur.clear();
     size_t n = 0;
     const uint32_t* mots = gcn_shader_spirv(e.sh, &n);
@@ -418,7 +458,8 @@ bool VersGlsl(Etage& e, float echelle) try {
     e.glsl = g.compile();
     PourUam(e.glsl);
     Tout(e.glsl, "sample in ", "in "); // une seule image par pixel ici
-    Tampons(e, e.glsl);
+    Tampons(e, e.glsl, grouper);
+    if (grouper) Grouper(e, e.glsl);
     if (echelle != 1) Reduire(e, e.glsl, echelle);
     OmbreSansGradient(e.glsl);
     // l'ordre des accès à la mémoire partagée est déjà tenu par barrier() ; MEMBAR attend toute la mémoire

@@ -12,10 +12,10 @@ index cfcd9fa..67ce4c8 100644
           assert(!"invalid store");
           emitNOP();
 diff --git a/third_party/uam/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/third_party/uam/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
-index 080be7a..8102b1e 100644
+index 080be7a..f62ad18 100644
 --- a/third_party/uam/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 +++ b/third_party/uam/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
-@@ -2730,6 +2730,15 @@ Converter::handleLOAD(Value *dst0[4])
+@@ -2730,8 +2730,32 @@ Converter::handleLOAD(Value *dst0[4])
        ind = fetchSrc(tgsi.getSrc(0).getIndirect(0), 0, 0);
  
     switch (tgsi.getSrc(0).getFile()) {
@@ -30,7 +30,24 @@ index 080be7a..8102b1e 100644
 +      break;
     case TGSI_FILE_BUFFER:
     case TGSI_FILE_MEMORY:
++      // A whole vec4 comes from a std430 vec4, which is 16-byte aligned: one load.
++      if (tgsi.getSrc(0).getFile() == TGSI_FILE_BUFFER && !ind &&
++          dst0[0] && dst0[1] && dst0[2] && dst0[3] &&
++          tgsi.getSrc(0).getSwizzle(0) == TGSI_SWIZZLE_X &&
++          tgsi.getSrc(0).getSwizzle(3) == TGSI_SWIZZLE_W &&
++          tgsi.getSrc(1).getFile() != TGSI_FILE_IMMEDIATE) {
++         Instruction *ld = mkLoad(TYPE_B128, dst0[0],
++                                  makeSym(tgsi.getSrc(0).getFile(), r, -1, 0, 0),
++                                  fetchSrc(1, 0));
++         for (c = 1; c < 4; ++c)
++            ld->setDef(c, dst0[c]);
++         ld->cache = code->bufferAtomics[r] ? nv50_ir::CACHE_CG
++                                            : tgsi.getCacheMode();
++         break;
++      }
        for (c = 0; c < 4; ++c) {
+          if (!dst0[c])
+             continue;
 diff --git a/third_party/uam/mesa-imported/codegen/nv50_ir_peephole.cpp b/third_party/uam/mesa-imported/codegen/nv50_ir_peephole.cpp
 index cefb277..c99afce 100644
 --- a/third_party/uam/mesa-imported/codegen/nv50_ir_peephole.cpp

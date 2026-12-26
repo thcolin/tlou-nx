@@ -17,6 +17,7 @@
 #include <vector>
 #include "../commun/format.h"
 #include "../commun/srt.h"
+#include "shaders.h"
 extern "C" {
 #include "gow3_settings.h"
 FILE* g_gow3_log_file;
@@ -142,8 +143,8 @@ struct Cible {
 struct Texture { TexInfo i; DkImage image; };
 static Entete tete;
 static u32 table[TLR_NBLOCS];
-enum { JEU_ORIGINE, JEU_CORRIGE, JEU_LDG, JEU_960, NJEUX };
-static const u8 repli[NJEUX] = {0, 0, JEU_CORRIGE, JEU_CORRIGE};
+enum { JEU_ORIGINE, JEU_CORRIGE, JEU_LOT, JEU_960, NJEUX }; // JEU_LOT : calculs regroupés, jamais lus par E()
+static const u8 repli[NJEUX] = {0, 0, 0, JEU_CORRIGE};
 static std::vector<Etage> jeux[NJEUX];
 static u32 jeu;                               // jeu de shaders de la variante
 static const Etage& E(int n) {
@@ -476,8 +477,10 @@ static bool Charger(const char* chemin, float de, float a) {
     return !passes.empty();
 }
 
+static u32 vue_de_cible[256];                   // numéro de descripteur de la vue lue par texture, 0 si aucune
 static bool blanche_prete;
 static void Descripteurs() {
+    memset(vue_de_cible, 0, sizeof vue_de_cible);
     memset(hach_vues, 0, sizeof hach_vues), memset(hach_samplers, 0, sizeof hach_samplers), memset(hach_cibles, 0, sizeof hach_cibles);
     DkImageDescriptor* di = (DkImageDescriptor*)z_desc.cpu;
     // vue 0 : texture blanche de remplacement
@@ -505,6 +508,7 @@ static void Descripteurs() {
         const Vue& v = vues[i];
         const DkImageView iv = VueImage(v);
         dkImageDescriptorInitialize(&di[i + 1], &iv, v.stockage, false);
+        if (v.cible && !v.stockage && v.index < 256) vue_de_cible[v.index] = i + 1;
         u32 h = Melange(v.t, 8, v.type | v.stockage << 4);
         while (hach_vues[h & 4095]) h++;
         hach_vues[h & 4095] = i + 1;
@@ -513,6 +517,7 @@ static void Descripteurs() {
     DkSampler s;
     dkSamplerDefaults(&s);
     s.minFilter = s.magFilter = DkFilter_Linear;
+    s.wrapMode[0] = s.wrapMode[1] = DkWrapMode_ClampToEdge;
     dkSamplerDescriptorInitialize(&ds[0], &s);
     for (size_t i = 0; i < samplers.size(); i++) {
         const SamplerInfo& a = samplers[i];
@@ -561,9 +566,8 @@ static bool verifier; // compare les données aplaties à celles de la capture, 
 
 struct Flux { DkGpuAddr adresse; u32 pas, taille; };
 static Flux flux[16];                          // tampons lus par l'assembleur de sommets
-static void Lier(const Etage& e, const u32* ud, DkStage st, u32* empreinte, u32 cle) {
-    alignas(16) static u32 plat[16384];
-    const u64 a = detail ? armGetSystemTick() : 0;
+alignas(16) static u32 plat[16384];
+static void Aplatir(const Etage& e, const u32* ud, u32* empreinte, u32 cle) {
     memcpy(plat, ud, 64);
     if (e.i.plat > 16) memset(plat + 16, 0, (e.i.plat - 16) * 4);
     if (e.i.nprog) srt_executer(e.prog, e.i.nprog, ud, plat, Lire);
@@ -574,6 +578,34 @@ static void Lier(const Etage& e, const u32* ud, DkStage st, u32* empreinte, u32 
         for (u32 i = 0; i < e.i.plat * 4; i++) h = (h ^ ((const u8*)plat)[i]) * 0x100000001b3ull;
         *empreinte = *empreinte * 31 + (u32)h;
     }
+}
+struct Adresse { u32 pl, n, pas; };            // place dans la mémoire du jeu, 0 si absent
+static Adresse Adresser(const Etage& e, const Tampon& q) {
+    u32 v[4];
+    Adresse a{0, 0, 0};
+    if (!lecture(&q.v, plat, v)) return a;
+    u64 ad = v[0] | (u64)(v[1] & 0xFF) << 32;
+    u32 nr = v[2];
+    a.pas = v[1] >> 16 & 0x3FFF;
+    if (q.v.post == 1) a.pas |= q.masque_dw1 >> 16 & 0x3FFF;
+    else if (q.v.post == 2) ad += (u64)e.i.code << 8, a.pas |= q.masque_dw1 >> 16 & 0x3FFF;
+    else if (q.v.post == 3) a.pas = 0, nr <<= q.decalage_dw2;
+    a.n = a.pas ? a.pas * nr : nr;
+    if (a.n >= 0x80000000u) a.n = 64 << 20;
+    a.pl = a.n && ad ? Place(ad) : 0;
+    if (!a.pl && ad && a.n) NonGere("tampon hors de la mémoire capturée");
+    if (!a.pl) a.n = 0;
+    return a;
+}
+static void Constantes(const Emplacement& p, const Adresse& a, u32* vers) {
+    const u32 k = std::min<u32>(p.mots, a.n / 4);
+    memcpy(vers + p.debut, z_jeu.cpu + a.pl, k * 4);
+    memset(vers + p.debut + k, 0, (p.mots - k) * 4);
+}
+
+static void Lier(const Etage& e, const u32* ud, DkStage st, u32* empreinte, u32 cle) {
+    const u64 a = detail ? armGetSystemTick() : 0;
+    Aplatir(e, ud, empreinte, cle);
     const u64 b = detail ? armGetSystemTick() : 0;
     // un seul bloc : constantes de l'étage, données aplaties, décalages, plans de coupe
     struct { float o[4]; u32 dec[12]; u32 taille[56]; float point; u32 objet, vide[2]; } pousse;
@@ -592,28 +624,12 @@ static void Lier(const Etage& e, const u32* ud, DkStage st, u32* empreinte, u32 
     for (u32 i = 0; i < e.i.ntampons; i++) {
         const Tampon& q = e.tampons[i];
         const u8 sorte = e.places ? e.places[i].sorte : PLACE_SSBO;
-        u32 v[4];
         DkBufExtents x{q.ecrit ? z_gds.gpu + 0x10000 : z_jeu.gpu, 256}; // absent : zéros en lecture, rebut en écriture
         if (q.type == 0) {
-            u32 n = 0, pas = 0, pl = 0;
-            if (lecture(&q.v, plat, v)) {
-                u64 ad = v[0] | (u64)(v[1] & 0xFF) << 32;
-                u32 nr = v[2];
-                pas = v[1] >> 16 & 0x3FFF;
-                if (q.v.post == 1) pas |= q.masque_dw1 >> 16 & 0x3FFF;
-                else if (q.v.post == 2) ad += (u64)e.i.code << 8, pas |= q.masque_dw1 >> 16 & 0x3FFF;
-                else if (q.v.post == 3) pas = 0, nr <<= q.decalage_dw2;
-                n = pas ? pas * nr : nr;
-                if (n >= 0x80000000u) n = 64 << 20;
-                pl = n && ad ? Place(ad) : 0;
-                if (!pl && ad && n) NonGere("tampon hors de la mémoire capturée");
-            }
-            if (!pl) n = 0;
+            const auto [pl, n, pas] = Adresser(e, q);
             pousse.taille[q.unite] = e.places ? std::max(n, 4u) : n; // les shaders corrigés bornent l'index à taille - 1
             if (sorte == PLACE_PLAT) {
-                const u32 k = std::min<u32>(e.places[i].mots, n / 4);
-                memcpy(plat + e.places[i].debut, z_jeu.cpu + pl, k * 4);
-                memset(plat + e.places[i].debut + k, 0, (e.places[i].mots - k) * 4);
+                Constantes(e.places[i], {pl, n, pas}, plat);
             } else if (sorte == PLACE_UBO) {
                 if (pl) ub[e.places[i].fente] = {z_jeu.gpu + (pl & ~255u), (n + (pl & 255) + 255) & ~255u}, bases[i] = (pl & 255) >> 2;
                 else ub[e.places[i].fente] = {z_jeu.gpu, 256};
@@ -691,14 +707,14 @@ static void Oublier() { memset(&lie, 0xFF, sizeof lie); }
 template <int N> static bool Change(u32 (&a)[N], const u32 (&b)[N]) { if (!memcmp(a, b, sizeof b)) return false; memcpy(a, b, sizeof b); n_etats++; return true; }
 
 static u32 options;
-enum { O_FILE = 1, O_LEGERES = 2, O_TISSU_GROUPE = 4, O_COMPRESSION = 8, O_960 = 16, O_TISSU = 32, O_OMBRES = 64, O_AO = 128, O_FIN = 256 };
+enum { O_FILE = 1, O_LEGERES = 2, O_TISSU_GROUPE = 4, O_COMPRESSION = 8, O_960 = 16, O_TISSU = 32, O_OMBRES = 64, O_AO = 128, O_FIN = 256, O_SAUT = 512, O_LOT = 1024, O_LISSER = 2048, O_CATMULL = 4096, O_AGRANDIR = 8192, O_PREPARATIONS = 16384, O_FINITION = O_CATMULL | O_AGRANDIR };
 // Ce qu'un levier saute dans chaque scène, et ce qui prend la place du résultat : une surface effacée, ou le groupe
 // d'avant qui dessine dans `vers` au lieu de `cible`
 struct Levier { u32 option; u16 de, a; s8 cible, vers, vide; float valeur, alpha; };
-struct Reglages { const char* scene; u16 tissu_de, tissu_a; s8 ombres; Levier l[8]; };
+struct Reglages { const char* scene; u16 tissu_de, tissu_a; s8 ombres; Levier l[8]; u16 ecran; s8 fin[3], ecrite; }; // ecran : groupe qui écrit l'image finale ; fin : surfaces de la fin d'image, la dernière libre
 static const Reglages reglages[2] = {
-    {"uni", 1, 6, 3, {{O_AO, 36, 38, -1, -1, 9, 1, 1}, {O_AO, 41, 43, -1, -1, 13, 1, 1}, {O_FIN, 106, 109, -1, -1, 34, 0, 0}, {O_FIN, 111, 112, 37, 39, -1, 0, 0}, {O_FIN, 113, 114, -1, -1, 41, 0, 1}}},
-    {"mil", 9, 10, -1, {{O_AO, 31, 33, -1, -1, 13, 1, 1}, {O_AO, 36, 38, -1, -1, 17, 1, 1}, {O_FIN, 104, 107, -1, -1, 37, 0, 0}, {O_FIN, 109, 110, 40, 42, -1, 0, 0}, {O_FIN, 111, 112, -1, -1, 44, 0, 1}}},
+    {"uni", 1, 6, 3, {{O_AO, 36, 38, -1, -1, 9, 1, 1}, {O_AO, 41, 43, -1, -1, 13, 1, 1}, {O_FIN, 106, 109, -1, -1, 34, 0, 0}, {O_FIN, 111, 112, 37, 39, -1, 0, 0}, {O_FIN, 113, 114, -1, -1, 41, 0, 1}, {O_PREPARATIONS, 75, 86, -1, -1, -1, 0, 0}, {O_PREPARATIONS, 100, 102, -1, -1, -1, 0, 0}}, 117, {37, 39, 38}, 43},
+    {"mil", 9, 10, -1, {{O_AO, 31, 33, -1, -1, 13, 1, 1}, {O_AO, 36, 38, -1, -1, 17, 1, 1}, {O_FIN, 104, 107, -1, -1, 37, 0, 0}, {O_FIN, 109, 110, 40, 42, -1, 0, 0}, {O_FIN, 111, 112, -1, -1, 44, 0, 1}, {O_PREPARATIONS, 69, 80, -1, -1, -1, 0, 0}, {O_PREPARATIONS, 98, 100, -1, -1, -1, 0, 0}}, 115, {40, 42, 41}, 46},
 };
 static const Reglages* ici;
 static bool Etat(const Passe& p, bool* egal, bool* peut_tot) {
@@ -944,6 +960,128 @@ static void Calculer(const Passe& p, const u32* cs, const u32* w) {
     n_calculs++;
 }
 
+// ---------------------------------------------------------------- calculs regroupés
+constexpr u32 LOT_MOTS = 96, LOT_MAX = 170, LOT_GROUPES = 16384;
+static struct { int etage = -1; u32 n, groupes; u32 t[LOT_MAX * LOT_MOTS], g[LOT_GROUPES]; } lot;
+static struct { u32 pl, n, ou; } alignes[64];  // copies alignées déjà faites pour cette image
+static u32 n_alignes, n_lots;
+static void EnvoyerLot() {
+    if (lot.etage < 0) return;
+    const Etage& e = jeux[JEU_LOT][lot.etage];
+    const u32 nt = (lot.n * LOT_MOTS * 4 + 255) & ~255u, ng = (lot.groupes * 4 + 255) & ~255u;
+    const Tranche t = Prendre(nt + ng);
+    memcpy(t.cpu, lot.t, lot.n * LOT_MOTS * 4);
+    memcpy(t.cpu + nt, lot.g, lot.groupes * 4);
+    const DkShader* s = &e.shader;
+    dkCmdBufBindShaders(cmd, DkStageFlag_Compute, &s, 1);
+    const DkBufExtents ub[3] = {{t.gpu, 256}, {t.gpu, nt}, {t.gpu + nt, ng}};
+    dkCmdBufBindUniformBuffers(cmd, DkStage_Compute, 0, ub, 3);
+    const DkBufExtents sb[2] = {{z_anneau.gpu, z_anneau.taille}, {z_jeu.gpu, z_jeu.taille}};
+    dkCmdBufBindStorageBuffers(cmd, DkStage_Compute, 14, sb, 2);
+    dkCmdBufDispatchCompute(cmd, lot.groupes, 1, 1);
+    n_lots++;
+    lot.etage = -1;
+}
+static bool AjouterAuLot(const Passe& p, const u32* cs, const u32* w) {
+    if ((size_t)p.vs >= jeux[JEU_LOT].size() || !jeux[JEU_LOT][p.vs].pret || p.drapeaux & F_LIT_GPU) return false;
+    const Etage& e = jeux[JEU_LOT][p.vs];
+    const Tampon* premier = e.tampons;
+    if (lot.etage != p.vs || lot.n == LOT_MAX) { EnvoyerLot(); lot.etage = p.vs, lot.n = lot.groupes = 0; }
+    u32 h = 0;
+    Aplatir(e, cs + 0x40, &h, (&p - passes.data()) * 2);
+    if (verifier && h != p.mots_verif) verifs_ko++;
+    u32* t = lot.t + lot.n * LOT_MOTS;
+    memset(t, 0, 24 * 4);
+    u32 elements = 0;
+    for (u32 i = 0; i < e.i.ntampons; i++) {
+        const Tampon& q = e.tampons[i];
+        if (q.type) continue;
+        const Adresse a = Adresser(e, q);
+        if (&q == premier) elements = a.pas ? a.n / a.pas : 0;
+        t[12 + q.unite] = std::max(a.n, 4u);
+        const u8 sorte = e.places[i].sorte;
+        if (sorte == PLACE_PLAT) Constantes(e.places[i], a, plat);
+        else if (sorte == PLACE_ALIGNE) {
+            u32 k = 0;
+            while (k < n_alignes && (alignes[k].pl != a.pl || alignes[k].n != a.n)) k++;
+            if (k == n_alignes) {
+                if (n_alignes == 64) k = n_alignes = 0;
+                const Tranche c = Prendre(a.n + 16);
+                memcpy(c.cpu, z_jeu.cpu + a.pl, a.n);
+                alignes[k] = {a.pl, a.n, (u32)(c.cpu - z_anneau.cpu) / 4};
+                n_alignes++;
+            }
+            t[i] = alignes[k].ou;
+        } else {
+            if (a.pl & 15) NonGere("tampon regroupé non aligné, étage %d", p.vs);
+            t[i] = a.pl / 4;
+        }
+    }
+    memcpy(t + 24, plat, e.suite.plat_mots * 4);
+    elements = std::min(elements, w[1] * 1024);
+    const u32 g = (elements + 31) / 32;
+    if (lot.groupes + g > LOT_GROUPES) { // ce travail ouvre le lot suivant
+        static u32 garde[LOT_MOTS];
+        memcpy(garde, t, sizeof garde);
+        EnvoyerLot();
+        lot.etage = p.vs, lot.n = lot.groupes = 0;
+        memcpy(lot.t, garde, sizeof garde);
+    }
+    for (u32 k = 0; k < g; k++) lot.g[lot.groupes++] = lot.n << 16 | k;
+    lot.n++;
+    n_calculs++;
+    return true;
+}
+
+// ---------------------------------------------------------------- fin d'image : anticrénelage puis agrandissement
+static DkShader nus[4];                         // plein.vert, lisser, catmull, agrandir
+static void DessinerPlein(int vers, int source, const DkShader* ps) {
+    const Cible &v = cibles[vers], &s = cibles[source];
+    DkImageView iv;
+    dkImageViewDefaults(&iv, &v.image);
+    const DkImageView* pv = &iv;
+    dkCmdBufBindRenderTargets(cmd, &pv, 1, nullptr);
+    const DkViewport vp{0, 0, (float)v.l, (float)v.h, 0, 1};
+    const DkViewportSwizzle sw{DkSwizzle_PositiveX, DkSwizzle_PositiveY, DkSwizzle_PositiveZ, DkSwizzle_PositiveW};
+    const DkScissor sc{0, 0, v.l, v.h};
+    dkCmdBufSetViewports(cmd, 0, &vp, 1);
+    dkCmdBufSetViewportSwizzles(cmd, 0, &sw, 1);
+    dkCmdBufSetScissors(cmd, 0, &sc, 1);
+    DkRasterizerState rs;
+    dkRasterizerStateDefaults(&rs);
+    rs.cullMode = DkFace_None;
+    DkColorState cs;
+    dkColorStateDefaults(&cs);
+    DkColorWriteState cw;
+    dkColorWriteStateDefaults(&cw);
+    DkDepthStencilState ds;
+    dkDepthStencilStateDefaults(&ds);
+    ds.depthTestEnable = ds.depthWriteEnable = false;
+    dkCmdBufBindRasterizerState(cmd, &rs);
+    dkCmdBufBindColorState(cmd, &cs);
+    dkCmdBufBindColorWriteState(cmd, &cw);
+    dkCmdBufBindDepthStencilState(cmd, &ds);
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+    const DkShader* sh[2] = {&nus[0], ps};
+    dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, sh, 2);
+    const Tranche t = Prendre(256);
+    const float r[4] = {1.f / s.l, 1.f / s.h, (float)s.l, (float)s.h};
+    memcpy(t.cpu, r, sizeof r);
+    const DkBufExtents ub{t.gpu, 256};
+    dkCmdBufBindUniformBuffers(cmd, DkStage_Fragment, 0, &ub, 1);
+    const DkResHandle h = dkMakeTextureHandle(vue_de_cible[source], 0);
+    dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, &h, 1);
+    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    n_dessins++;
+    Oublier();
+}
+static void Finir() {
+    int source = ici->fin[0];
+    if (options & O_LISSER) { Barriere(); DessinerPlein(ici->fin[2], source, &nus[1]); source = ici->fin[2]; }
+    Barriere();
+    DessinerPlein(ici->ecrite, source, &nus[options & O_CATMULL ? 2 : 3]);
+}
+
 static bool mauvais[512];      // groupes qui ont mis le GPU en erreur
 static void CommencerCommandes() {
     dkCmdBufClear(cmd);
@@ -992,6 +1130,8 @@ static void Enregistrer(A&& apres_groupe) {
     memcpy(R, regs_depart.data(), sizeof R);
     memcpy(C, regs_depart.data() + 0x10000, sizeof C);
     anneau_pris = 0;
+    n_alignes = n_lots = 0;
+    lot.etage = -1;
     n_dessins = n_calculs = n_barrieres = n_etats = n_mots_plats = 0;
     int suivante = -1;
     u32 groupe = ~0u;
@@ -1023,8 +1163,9 @@ static void Enregistrer(A&& apres_groupe) {
             passe_courante = suivante;
             suivante = -1;
             if (p.type == P_RIEN) continue;
-            if (p.groupe != groupe) { if (groupe != ~0u) apres_groupe(groupe); groupe = p.groupe; }
+            if (p.groupe != groupe) { if (groupe != ~0u) EnvoyerLot(), apres_groupe(groupe); groupe = p.groupe; }
             if (mauvais[groupe & 511]) continue;
+            if (options & O_SAUT && p.drapeaux & F_INUTILE && p.vs >= 3 && p.vs <= 8) { barriere_due |= p.drapeaux & F_BARRIERE; continue; }
             const bool tissu = ici && groupe >= ici->tissu_de && groupe <= ici->tissu_a;
             if (!tissu) finir_tissu();
             bool saute = tissu && options & O_TISSU;
@@ -1042,7 +1183,10 @@ static void Enregistrer(A&& apres_groupe) {
                 remis.push_back(r);
                 continue;
             }
-            if (p.drapeaux & F_BARRIERE || barriere_due) Barriere(), barriere_due = false;
+            if (p.drapeaux & F_BARRIERE || barriere_due) EnvoyerLot(), Barriere(), barriere_due = false;
+            if (options & O_LOT && p.type == P_CALCUL && op == 0x15 && AjouterAuLot(p, sh, q)) continue;
+            EnvoyerLot();
+            if (ici && options & O_FINITION && groupe == ici->ecran) { Finir(); continue; }
             if (p.type == P_COPIE) {
                 CopierSurface(p.source, p.dest);
                 continue;
@@ -1059,6 +1203,7 @@ static void Enregistrer(A&& apres_groupe) {
         if (anneau && base >= 0x2E00 && base < 0x2F00) { if (base + n - 2 <= 0x2F00) memcpy(&C[anneau & 15][base - 0x2E00], q + 2, (n - 2) * 4); }
         else if (base + n - 2 <= 0x10000) { u32* d = &R[base]; for (u32 i = 0; i < n - 2; i++) d[i] = q[i + 2]; }
     }
+    EnvoyerLot();
     finir_tissu();
     if (groupe != ~0u) apres_groupe(groupe);
 }
@@ -1274,23 +1419,24 @@ static void Memoire(const char* quand) {
 
 // ---------------------------------------------------------------- variantes
 struct Variante { const char *nom, *court; u32 jeu, options, gpu; };
-constexpr u32 SANS = O_FILE | O_LEGERES | O_TISSU_GROUPE, CHANGE = O_TISSU | O_OMBRES | O_AO | O_FIN | O_960;
+constexpr u32 ACQUIS = O_FILE | O_LEGERES | O_TISSU_GROUPE, LEVIERS = ACQUIS | O_TISSU | O_OMBRES | O_AO | O_FIN | O_960;
+constexpr u32 LEGER = LEVIERS | O_COMPRESSION | O_PREPARATIONS | O_SAUT | O_LOT, FINI = LEGER | O_LISSER | O_AGRANDIR;
 static const Variante variantes[] = {
-    {"Référence, version du premier essai", "référence", JEU_ORIGINE, 0, 768},
-    {"File agrandie, barrières légères", "file et barrières", JEU_ORIGINE, O_FILE | O_LEGERES, 768},
-    {"+ shaders corrigés", "+ shaders", JEU_CORRIGE, O_FILE | O_LEGERES, 768},
-    {"+ tissu regroupé", "+ tissu regroupé", JEU_CORRIGE, SANS, 768},
-    {"+ surfaces comprimées", "+ compression", JEU_CORRIGE, SANS | O_COMPRESSION, 768},
-    {"Shaders corrigés, lectures LDG", "lectures LDG", JEU_LDG, SANS, 768},
-    {"Change l'image : tissu et cheveux figés", "tissu figé", JEU_CORRIGE, SANS | O_TISSU, 768},
-    {"Change l'image : ombres en demi-taille", "ombres réduites", JEU_CORRIGE, SANS | O_OMBRES, 768},
-    {"Change l'image : sans occlusion ambiante", "sans occlusion", JEU_CORRIGE, SANS | O_AO, 768},
-    {"Change l'image : sans effets de fin", "sans effets de fin", JEU_CORRIGE, SANS | O_FIN, 768},
-    {"Change l'image : rendu en 960x540", "960x540", JEU_960, SANS | O_960, 768},
-    {"Tous les leviers ensemble", "tous les leviers", JEU_960, SANS | CHANGE, 768},
-    {"921 MHz, image intacte", "intacte à 921", JEU_CORRIGE, SANS, 921},
-    {"921 MHz, tous les leviers", "leviers à 921", JEU_960, SANS | CHANGE, 921},
-    {"921 MHz, tous les leviers, surfaces comprimées", "leviers+compr. 921", JEU_960, SANS | CHANGE | O_COMPRESSION, 921},
+    {"Départ : tous les leviers, 960x540", "départ", JEU_960, LEVIERS, 768},
+    {"+ surfaces comprimées", "+ compression", JEU_960, LEVIERS | O_COMPRESSION, 768},
+    {"+ préparations des effets coupés", "+ préparations", JEU_960, LEVIERS | O_COMPRESSION | O_PREPARATIONS, 768},
+    {"+ sommets que rien ne lit, sautés", "+ sommets sautés", JEU_960, LEGER & ~O_LOT, 768},
+    {"+ sommets animés regroupés", "+ sommets regroupés", JEU_960, LEGER, 768},
+    {"Sommets regroupés, sans rien sauter", "regroupés sans saut", JEU_960, LEGER & ~O_SAUT, 768},
+    {"Fin en 960x540 : lissage, bicubique", "lissage, bicubique", JEU_960, LEGER | O_LISSER | O_CATMULL, 768},
+    {"Fin en 960x540 : lissage, suivi d'arêtes", "lissage, arêtes", JEU_960, FINI, 768},
+    {"Fin en 960x540 : suivi d'arêtes seul", "arêtes seules", JEU_960, LEGER | O_AGRANDIR, 768},
+    {"La 8, avec le tissu animé", "8 + tissu", JEU_960, FINI & ~O_TISSU, 768},
+    {"La 8, avec l'occlusion ambiante", "8 + occlusion", JEU_960, FINI & ~O_AO, 768},
+    {"La 8, avec les ombres pleines", "8 + ombres", JEU_960, FINI & ~O_OMBRES, 768},
+    {"La 8, avec tissu, occlusion et ombres", "8 + les trois", JEU_960, FINI & ~(O_TISSU | O_AO | O_OMBRES), 768},
+    {"La 5 en 1280x720", "5 en 1280x720", JEU_CORRIGE, LEGER & ~O_960, 768},
+    {"La 8 sur batterie, GPU à 460 MHz", "8 à 460 MHz", JEU_960, FINI, 460},
 };
 constexpr u32 NV = sizeof variantes / sizeof variantes[0];
 struct Mesure { double gpu, cpu; bool faite, erreur; };
@@ -1312,7 +1458,8 @@ static bool Activer(const Variante& v) {
         Cible& c = cibles[i];
         const bool ecran = i == tete.cible_finale;
         const bool reductible = c.i.largeur == 1280 && c.i.hauteur == 720 && !c.i.stockage && c.i.format != DkImageFormat_RG11B10_Float && !ecran;
-        c.ech = reductible && v.options & O_960 ? 0.75f : ici && (int)i == ici->ombres && v.options & O_OMBRES ? 0.5f : 1;
+        const bool fin = ici && v.options & O_FINITION && ((int)i == ici->fin[0] || (int)i == ici->fin[1] || (int)i == ici->fin[2]);
+        c.ech = (reductible || fin) && v.options & O_960 ? 0.75f : ici && (int)i == ici->ombres && v.options & O_OMBRES ? 0.5f : 1;
         c.l = (u32)(c.i.largeur * c.ech), c.h = (u32)(c.i.hauteur * c.ech);
         const bool cc = comp && !c.i.stockage && !ecran;
         if (c.ech == 1) { FormerCible(c, &c.image, &c.plein, c.l, c.h, cc); continue; }
@@ -1375,6 +1522,30 @@ static void ReleverTissu(Tissu* t) {
     t->empreintes.push_back(h);
 }
 
+// bruts.txt : tout ce que les calculs ont écrit, comparé à la première variante passée
+static void ComparerTampons() {
+    static std::vector<u8> premier;
+    std::vector<u8> d;
+    u32 ecarts = 0, depart = 0, ou = 0;
+    for (auto& r : restaure) {
+        dkCmdBufClear(cmd_aux);
+        dkCmdBufAddMemory(cmd_aux, z_desc.bloc, z_desc.taille - 0x40000, 0x40000);
+        const u32 n = std::min(r.taille, z_lecture.taille);
+        dkCmdBufCopyBuffer(cmd_aux, z_jeu.gpu + r.offset, z_lecture.gpu, n);
+        dkCmdBufBarrier(cmd_aux, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        Envoyer(cmd_aux, true);
+        const size_t at = d.size();
+        d.insert(d.end(), z_lecture.cpu, z_lecture.cpu + n);
+        const float *a = (const float*)&d[at], *b = at + n <= premier.size() ? (const float*)&premier[at] : a, *c = (const float*)(z_copie.cpu + at);
+        for (u32 i = 0; i < n / 4; i++) {
+            if (memcmp(&a[i], &c[i], 4)) depart++;
+            if (memcmp(&a[i], &b[i], 4) && !(fabsf(a[i] - b[i]) <= 1e-4f * (1 + fabsf(b[i])))) { if (!ecarts++) ou = r.offset + i * 4; }
+        }
+    }
+    Dire("  tampons écrits : %zu Kio, %u mots changés depuis le début de l'image, %u différents de la première variante (premier à 0x%x)", d.size() >> 10, depart, ecarts, ou);
+    if (premier.size() != d.size()) premier = d;
+}
+
 // Le GPU s'est arrêté : groupe par groupe, pour nommer le fautif
 static void Diagnostiquer(const Variante& v) {
     if (!Activer(v)) return;
@@ -1431,12 +1602,13 @@ static bool Mesurer(u32 scene, u32 nv) { // faux : arrêt demandé
         dkQueueWaitIdle(file_gpu);
         if (file_perdue) { m.erreur = true; Dire("  le GPU s'est arrêté, image %u", it); Diagnostiquer(v); return true; }
         if (it == 0) {
-            Dire("  %u dessins, %u calculs, %u barrières ; %u passes aux tables différentes de la capture", n_dessins, n_calculs, n_barrieres, verifs_ko);
+            Dire("  %u dessins, %u calculs dont %u lots, %u barrières ; %u passes aux tables différentes de la capture", n_dessins, n_calculs, n_lots, n_barrieres, verifs_ko);
             if (ReleverCible(tete.cible_finale, 0)) {
                 char nom[128];
                 snprintf(nom, sizeof nom, DOSSIER "images/%s_%02u.bmp", ici ? ici->scene : "scene", nv + 1);
                 EcrireBmp(nom, z_lecture.cpu, BGR10A2, 1280, 720, 1);
             }
+            if (bruts) ComparerTampons();
             if (bruts) for (size_t i = 0; i < cibles.size(); i++) if (ReleverCible(i, 0)) {
                 char nom[128];
                 snprintf(nom, sizeof nom, DOSSIER "etapes/v%02u_c%02zu.bmp", nv + 1, i);
@@ -1511,6 +1683,9 @@ static bool Scene(u32 n, const char* image, const char* shaders) { // faux : arr
         u32 at = 0;
         for (auto& r : restaure) memcpy(z_copie.cpu + at, z_jeu.cpu + r.offset, r.taille), at += r.taille;
         dkMemBlockFlushCpuCache(z_jeu.bloc, 0, z_jeu.taille);
+        const u8* const dksh[4] = {plein_vert_dksh, lisser_frag_dksh, catmull_frag_dksh, agrandir_frag_dksh};
+        const size_t tailles[4] = {plein_vert_dksh_size, lisser_frag_dksh_size, catmull_frag_dksh_size, agrandir_frag_dksh_size};
+        for (int i = 0; i < 4; i++) if (!ChargerShader(&nus[i], dksh[i], tailles[i], false)) Dire("shader de fin d'image %d refusé", i);
         for (auto& r : reglages) if (!strncmp(tete.scene, r.scene, 3)) ici = &r;
         Memoire("scène chargée");
         for (int i = 0; i < 8; i++) Dire("  %-34s %8.1f Mio", usages[i], octets_gpu[i] / 1048576.0);

@@ -50,10 +50,10 @@ typedef struct {
 } Vue;
 typedef struct { uint32_t s[4]; uint32_t compare; uint8_t min, mag, mip, bord, u, v, w, fonction; float lod_min, lod_max, biais, aniso; } SamplerInfo;
 
-enum { PLACE_SSBO = 0, PLACE_PLAT, PLACE_UBO, PLACE_FLUX }; // où un étage optimisé lit un tampon
+enum { PLACE_SSBO = 0, PLACE_PLAT, PLACE_UBO, PLACE_FLUX, PLACE_ALIGNE }; // où un étage optimisé lit un tampon
 
 enum { P_DESSIN = 0, P_CALCUL, P_COPIE, P_RIEN };
-enum { F_BARRIERE = 1, F_EFFACE_PROF = 2, F_EFFACE_STENCIL = 4, F_EFFACE_COUL = 8 };
+enum { F_BARRIERE = 1, F_EFFACE_PROF = 2, F_EFFACE_STENCIL = 4, F_EFFACE_COUL = 8, F_INUTILE = 16, F_LIT_GPU = 32 }; // F_LIT_GPU : lit ce qu'un calcul de la même image vient d'écrire
 typedef struct {
     uint8_t type, drapeaux, efface_coul, groupe_debut;
     int16_t vs, ps;                    // pour un calcul, vs = compute shader
@@ -64,6 +64,8 @@ typedef struct {
 } Passe;
 typedef struct { uint32_t offset, taille; } Plage;
 typedef struct { uint64_t adresse; uint32_t taille, passe, tampon, vide; } Attendu;   // B_ATTENDU : ce qu'un calcul a écrit sur le Mac, puis ses octets
+// Calculs regroupés (JEU_GROUPE du NRO) : 24 uvec4 par travail, adresses des tampons en mots dans la mémoire du jeu (3), leurs
+// tailles en octets (3), données aplaties et constantes (18). Un tampon PLACE_ALIGNE est recopié dans un bloc aligné sur 16.
 // B_PLATS : données aplaties des passes dont les tables sortent d'un calcul de la même image, que le processeur lirait trop tôt.
 // Suite de PlatPret puis `mots` mots.
 typedef struct { uint32_t passe, etage, mots, differe; } PlatPret;   // etage : 0 vertex ou calcul, 1 pixel

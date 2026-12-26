@@ -1,5 +1,6 @@
 // Capture du Mac -> image à rejouer sur la Switch.
 // Usage : convertir glsl <frame_dir> <dossier glsl>            écrit un GLSL par étage, à compiler avec UAM
+// Avec l'échelle 0, seuls sont écrits les calculs regroupés.
 //         convertir paquet <frame_dir> <dossier glsl> <sortie.tlr> <nom de scène>
 //         convertir shaders <frame_dir> <dossier glsl> <sortie.tlr> <jeu>:<dossier>[:<échelle>[:<dossier de base>]]...
 // Un jeu de shaders s'ajoute à un paquet déjà sur la carte ; avec un dossier de base, seuls les étages différents sont écrits.
@@ -7,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <array>
 #include <functional>
 #include "api/gcn_shader_internal.h"
 #include "capture.h"
@@ -233,13 +235,15 @@ static float Demi(uint32_t h) {
 template <class T> static void Mettre(std::vector<uint8_t>& o, const T* p, size_t n) { o.insert(o.end(), (const uint8_t*)p, (const uint8_t*)(p + n)); }
 
 static float echelle = 1;
+static bool grouper;
 static void Etages(const std::string& dossier, std::vector<std::vector<uint8_t>>& be, size_t& code, size_t& sans) {
     for (Etage* e : etages) {
         char nom[64];
         snprintf(nom, sizeof nom, "/%04d.%s.dksh", e->num, e->info.sw_stage == GCN_SW_VERTEX ? "vert" : e->info.sw_stage == GCN_SW_FRAGMENT ? "frag" : "comp");
         std::vector<uint8_t> dksh, o;
         if (!ps4gnm_capture::ReadFile(dossier + nom, &dksh)) sans++;
-        VersGlsl(*e, echelle);
+        VersGlsl(*e, echelle, grouper);
+        if (grouper && !e->groupable) dksh.clear();
         const auto prog = srt_serrer(e->sh->info.srt_info.program);
         EtageInfo i{};
         i.stade = e->info.sw_stage == GCN_SW_VERTEX ? 0 : e->info.sw_stage == GCN_SW_FRAGMENT ? 1 : 2;
@@ -470,6 +474,8 @@ int main(int c, char** a) {
     std::map<Etage*, std::set<int>> cibles_de;
     std::map<Etage*, std::vector<std::set<int>>> images_de;
     std::map<uint64_t, std::pair<Attendu, std::vector<uint8_t>>> attendus;
+    struct Acces { std::vector<Plage64> lit, ecrit; bool calcul, surface; };
+    std::map<uint32_t, Acces> acces;
     std::vector<Plage64> sales;         // écrits depuis la dernière barrière
     std::set<int> cibles_sales, textures_ecrites;
     std::string groupe_avant;
@@ -652,6 +658,7 @@ int main(int c, char** a) {
         groupe_avant = cle;
         o.groupe = groupe;
         passes_dedans++;
+        acces[p.index] = {lit, ecrit, o.type == P_CALCUL, !cecrit.empty()};
         if (journal_passes) {
             fprintf(journal_passes, "%u %d %d g%u %s%s lit", p.index, o.vs, o.ps, groupe, dessin ? "dessin" : o.type == P_COPIE ? "copie" : "calcul", o.drapeaux & F_BARRIERE ? " B" : "");
             for (int x : clit) fprintf(journal_passes, " c%02d", x);
@@ -674,6 +681,34 @@ int main(int c, char** a) {
             if (it != unis.begin() && std::prev(it)->first + std::prev(it)->second > a && par_gpu.insert(q).second && par_gpu.size() < 6) printf("  table lue dans un tampon écrit par le GPU : passe %u, 0x%llx + %llu\n", q, (unsigned long long)a, (unsigned long long)n);
         }
         printf("  %zu passes ont leurs tables dans un tampon écrit par le GPU\n", par_gpu.size());
+        // Calculs dont rien ne lit le résultat dans l'image, ni un dessin, ni un calcul utile, ni une table
+        for (auto& [q, a, n] : tables_lues) if (acces.count(q)) acces[q].lit.push_back({a, n});
+        std::vector<Plage64> faits;
+        for (auto& [q, x] : acces) {
+            for (auto& r : x.lit) for (auto& w : faits) if (x.calcul && r.first < w.first + w.second && w.first < r.first + r.second) passes[q].drapeaux |= F_LIT_GPU;
+            faits.insert(faits.end(), x.ecrit.begin(), x.ecrit.end());
+        }
+        std::map<uint64_t, uint64_t> besoin; // réunion des plages lues plus loin
+        size_t inutiles = 0;
+        std::map<int, std::array<size_t, 2>> par_etage;
+        for (auto it = acces.rbegin(); it != acces.rend(); ++it) {
+            const Acces& x = it->second;
+            const auto lue = [&](const Plage64& w) { auto b = besoin.lower_bound(w.first + w.second); return b != besoin.begin() && std::prev(b)->second > w.first; };
+            bool utile_ = !x.calcul || x.surface || x.ecrit.empty();
+            for (auto& w : x.ecrit) utile_ |= lue(w);
+            par_etage[passes[it->first].vs][!utile_ && x.calcul]++;
+            if (!utile_) { passes[it->first].drapeaux |= F_INUTILE; inutiles++; continue; }
+            for (auto& [a, n] : x.lit) {
+                if (!n) continue;
+                uint64_t d = a, f = a + n;
+                auto b = besoin.upper_bound(f);
+                while (b != besoin.begin() && std::prev(b)->second >= d) { --b; d = std::min(d, b->first), f = std::max(f, b->second); b = besoin.erase(b); }
+                besoin[d] = f;
+            }
+        }
+        printf("  %zu calculs sans lecteur dans l'image :", inutiles);
+        for (auto& [e, n] : par_etage) if (n[1]) printf(" étage %d %zu sur %zu,", e, n[1], n[0] + n[1]);
+        printf("\n");
         const auto reductible = [&](int c) { return c >= 0 && cibles[c].i.largeur == 1280 && cibles[c].i.hauteur == 720 && !cibles[c].i.stockage && cibles[c].mtl != 90 && cibles[c].mtl != 92; };
         for (size_t c = 0; c < cibles.size(); c++) if (reductible(c)) printf("  surface réductible %zu\n", c);
         for (auto& [e, l] : cibles_de) for (int c : l) (reductible(c) ? e->cible_reduite : e->cible_pleine) = true;
@@ -725,7 +760,9 @@ int main(int c, char** a) {
             fclose(f);
         }
         for (Etage* e : etages) {
-            VersGlsl(*e, c > 4 ? atof(a[4]) : 1);
+            grouper = c > 4 && !atof(a[4]);
+            VersGlsl(*e, c > 4 && !grouper ? atof(a[4]) : 1, grouper);
+            if (grouper && !e->groupable) continue;
             if (!e->erreur.empty()) printf("étage %d : %s\n", e->num, e->erreur.c_str());
             char nom[64];
             snprintf(nom, sizeof nom, "/%04d.%s", e->num, e->info.sw_stage == GCN_SW_VERTEX ? "vert" : e->info.sw_stage == GCN_SW_FRAGMENT ? "frag" : "comp");
@@ -743,11 +780,14 @@ int main(int c, char** a) {
             uint32_t jeu = 0;
             echelle = 1;
             sscanf(a[j], "%u:%255[^:]:%f:%255s", &jeu, d, &echelle, base);
+            grouper = !echelle;
+            if (grouper) echelle = 1;
             std::vector<std::vector<uint8_t>> be;
             size_t code = 0, sans = 0, ecrits_ = 0;
             Etages(d, be, code, sans);
             for (size_t i = 0; i < be.size(); i++) {
                 const Etage* e = etages[i];
+                if (grouper && !e->groupable) continue;
                 char nom[64];
                 snprintf(nom, sizeof nom, "/%04d.%s", e->num, e->info.sw_stage == GCN_SW_VERTEX ? "vert" : e->info.sw_stage == GCN_SW_FRAGMENT ? "frag" : "comp");
                 std::vector<uint8_t> x, y;
@@ -782,6 +822,7 @@ int main(int c, char** a) {
             Mettre(pp, q.plat.data(), q.plat.size());
         }
         printf("%zu étages de passes lisent des tables fausses quand le processeur est en avance\n", differents);
+        Vider(f, B_PASSES, 0, passes.data(), passes.size() * sizeof(Passe), true); // remplace celles du paquet, qui ne disent pas les calculs sans lecteur
         Vider(f, B_PLATS, 0, pp.data(), pp.size(), true);
         printf("%zu résultats du tissu sur le Mac ; fichier %ld Kio\n", n, ftell(f) >> 10);
         return fclose(f);

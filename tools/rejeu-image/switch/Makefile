@@ -15,11 +15,19 @@ CFLAGS := -g -Wall -O2 -ffunction-sections $(ARCH) -D__SWITCH__ -I$(OLYMPUS)/swi
 LDFLAGS := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(NOM).map
 $(NOM).nro: $(NOM).elf $(NOM).nacp
 	elf2nro $< $@ --icon=$(LIBNX)/default_icon.jpg --nacp=$(NOM).nacp
-$(NOM).elf: $(O)/rejeu.o $(O)/clocks_nx.o
-	$(CXX) $(LDFLAGS) $^ -L$(PORTLIBS)/lib -L$(LIBNX)/lib -ldeko3d$(if $(DEBUG),d) -lz -lnx -lm -o $@
-$(O)/rejeu.o: rejeu.cpp ../commun/format.h ../commun/srt.h
+NUS := plein.vert lisser.frag catmull.frag agrandir.frag
+$(O)/%.dksh: shaders/%
 	@mkdir -p $(O)
-	$(CXX) $(CFLAGS) -std=gnu++20 -fno-rtti -fno-exceptions -c $< -o $@
+	uam -s $(patsubst .%,%,$(suffix $*)) -o $@ $<
+$(O)/shaders.s: $(NUS:%=$(O)/%.dksh)
+	bin2s -a 8 -H $(O)/shaders.h $^ > $@
+$(O)/shaders.o: $(O)/shaders.s
+	$(CC) $(ARCH) -c $< -o $@
+$(NOM).elf: $(O)/rejeu.o $(O)/clocks_nx.o $(O)/shaders.o
+	$(CXX) $(LDFLAGS) $^ -L$(PORTLIBS)/lib -L$(LIBNX)/lib -ldeko3d$(if $(DEBUG),d) -lz -lnx -lm -o $@
+$(O)/rejeu.o: rejeu.cpp ../commun/format.h ../commun/srt.h $(O)/shaders.s
+	@mkdir -p $(O)
+	$(CXX) $(CFLAGS) -I$(O) -std=gnu++20 -fno-rtti -fno-exceptions -c $< -o $@
 $(O)/clocks_nx.o: $(OLYMPUS)/switch/source/clocks_nx.c
 	@mkdir -p $(O)
 	$(CC) $(CFLAGS) -w -c $< -o $@

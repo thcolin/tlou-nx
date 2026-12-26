@@ -28,8 +28,9 @@ struct Etage {
     std::vector<uint8_t> img_plein, img_reduit; // images : vues sur une surface pleine, sur une surface réductible
     bool cible_pleine = false, cible_reduite = false;
     bool plans = false, bases = false;
+    bool groupable = false;                 // rendu par VersGlsl en mode grouper
     int num = -1;
     std::string glsl, erreur;
 };
 void ProfilMaxwell(gcn_profile* p);
-bool VersGlsl(Etage& e, float echelle = 1);  // échelle des surfaces réductibles (960x540 : 0.75)
+bool VersGlsl(Etage& e, float echelle = 1, bool grouper = false);  // échelle des surfaces réductibles (960x540 : 0.75)

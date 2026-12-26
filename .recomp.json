@@ -18,7 +18,7 @@
     "x64recomp",
     "PS4Recomp"
   ],
-  "approach": "Feasibility study: the game's own calls and frames, recorded on a Mac, timed and drawn again on the Switch before any port",
+  "approach": "The game's x86-64 code translated ahead of time to ARM64, on a runtime adapted from PS4Recomp, with a deko3d renderer that reads the game's own command buffers",
   "maintainers": [
     {
       "name": "thcolin",
@@ -31,5 +31,5 @@
       "url": "https://github.com/KaueSantosOFC/OlympusPort"
     }
   ],
-  "notes": "Nothing plays yet. On the console: 35 to 65 ms of game code per frame, a frame drawn in 23 to 27 ms in 960x540 with lighter rendering; memory still about 160 MiB over the budget. Next: start the engine up to the title screen. The PS3 version was studied first and set aside."
+  "notes": "Nothing plays yet. On the console: the engine held the title screen for 33 minutes at 60 frames per second without a picture, and the live renderer drew ten consecutive frames of the university, at 31 ms of GPU and 38 ms of CPU per frame in 960x540 with frozen cloth. Next: join the two."
 }

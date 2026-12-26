@@ -2,10 +2,10 @@
 
 # tlou-nx
 
-**The Last of Us Remastered (PS4, 2014) on the Nintendo Switch, by static recompilation: a feasibility study.**
+**The Last of Us Remastered (PS4, 2014) on the Nintendo Switch, by static recompilation: a port in progress.**
 
-Nothing plays yet. This repository holds the measurements that decide whether a native port can run on the console,
-and the tools that made them.
+Nothing plays yet. The game's engine runs on the console without a picture, and the renderer draws the game's frames
+there on its own. The two are not joined yet. This repository holds their code, the measurements and the tools.
 
 ![Switch](https://img.shields.io/badge/Nintendo%20Switch-homebrew-E60012?logo=nintendoswitch&logoColor=white)
 ![deko3d](https://img.shields.io/badge/graphics-deko3d-5586A4)
@@ -30,13 +30,15 @@ passers-by, a heavy one.
 
 ## Status
 
-The game does not start on the Switch. Three steps were measured:
+The engine reaches the title screen on the Switch and ran there for 33 minutes at 60 frames per second, without
+drawing anything. The live renderer drew ten consecutive frames of the university on the console, correctly.
 
 | Step | Question | Result |
 |---|---|---|
 | 1. CPU | How fast does the game's code run on the Switch? | Fast enough: 35 ms of game code per frame at the university, 65 ms in Boston, summed over all cores |
 | 2. Memory | Does the game fit in the memory a Switch application gets? | Not yet: 1702 to 1920 MiB at the peak, for about 1760 MiB |
 | 3. GPU | Can the Switch draw the game's frames in time? | Yes, with lighter rendering: 27 ms at the university, 23 ms in Boston, in 960x540 |
+| 4. Engine | Does the game start and hold for 30 minutes? | Yes without a picture: 33 minutes at the title screen, 1198 MiB. With the live renderer: not tried yet |
 
 - The aim is 30 frames per second in handheld mode, with the console plugged in to power it over USB. That leaves 33 ms
   per frame for the GPU, and three cores times 33 ms, 100 ms, for the CPU.
@@ -54,14 +56,18 @@ The game does not start on the Switch. Three steps were measured:
 - The CPU also prepares the GPU's commands: 12 ms at the university, 9 in Boston, measured in step 3. With those and 8
   ms of sound, CPU time comes to 55 and 82 ms per frame. That fits under 100 ms only if the work spreads perfectly over the three cores, which real threads won't.
 
+- **Step 4**: the live renderer reads the game's own command buffers instead of a prepared frame. At the university, in
+  960x540 with frozen cloth, it takes 31 ms of GPU and 38 ms of CPU per frame, against the 27 and 12 ms of the
+  prepared frame. The CPU part has to come down.
+
 Next steps, each with a condition that stops the work:
 
-4. Start the engine up to the title screen. Stop if it hangs or crashes within 30 minutes.
-5. Make one level playable, the university, then Boston. Stop if the university runs under 25 frames per second, or
+- Join the engine and the live renderer: the title screen, with its picture.
+- Step 5: make one level playable, the university, then Boston. Stop if the university runs under 25 frames per second, or
    Boston under 20.
 
-A port still has to write fibers (`sceFiber`), the compute shaders that write to buffers, which the characters
-depend on, half-float conversions (F16C), and the Sony system libraries the game calls.
+Animated cloth and hair cost about 38 ms of GPU per frame at the university, so they stay frozen for now. Network,
+voice, JPEG, PNG and H.264 video answer as absent.
 
 ### The PS3 version
 
@@ -78,6 +84,7 @@ Notes and folder names are in French.
 | `docs/` | One page per step, and the PS3 study |
 | `tools/banc-processeur/` | Step 1: records the game's calls on the Mac, translates them and times them on the Switch |
 | `tools/mesure-memoire/` | Step 2: a patch for the Mac port that samples the memory the game writes, heap by heap, and the smaller heap sizes tried |
+| `tools/portage/` | Step 4: the engine's runtime and Switch layer, and the live renderer in `rendu/`. [LICENCES.md](tools/portage/LICENCES.md) lists the code it comes from |
 | `tools/rejeu-image/` | Step 3: captures a frame on the Mac and draws it again on the Switch with deko3d |
 
 ## Credits
@@ -87,6 +94,8 @@ Notes and folder names are in French.
   OlympusPort's copy of UAM, deko3d's shader compiler.
 - [TLOU-Remastered-Mac](https://github.com/Liawyer/TLOU-Remastered-Mac) by Liawyer, the Mac port the calls, frames and
   memory were recorded on.
+- [PS4Recomp](https://github.com/wie-project/PS4Recomp): the engine's runtime is built from its sources, taken from
+  the Mac port.
 - [devkitPro](https://devkitpro.org) for the compiler and libnx, and fincs for
   [deko3d](https://github.com/devkitPro/deko3d).
 

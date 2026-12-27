@@ -15,6 +15,7 @@ void ProfilMaxwell(gcn_profile* p) {
     p->needs_unorm_fixup = false;
     p->supports_depth_clip_control = true; // DkDepthMode réglé par draw
     p->needs_lds_barriers = true;
+    p->max_shared_memory_size = 48 << 10; // Maxwell
 }
 
 static void Tout(std::string& s, const std::string& a, const std::string& b) {

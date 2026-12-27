@@ -142,6 +142,13 @@ int tclamp(int a, int b, int c) { return clamp(a, b, c); }
 uint tclamp(uint a, uint b, uint c) { return clamp(a, b, c); }
 )";
     static const std::regex bornes("\\b(max|min|clamp)\\("), un("(shared_mem_u32\\[.+?\\]) = uint\\(subgroupAny\\((\\w+)\\)\\);"), tous("(shared_mem_u32\\[.+?\\]) = \\(subgroupBallot\\((.+?)\\)\\.xy\\)\\.x;");
+    if (s.find("shared uint shared_mem_u32[8256];") != std::string::npos) { // 256 octets de trop pour lavapipe : les seize derniers éléments sur 2040 les prêtent
+        for (u32 k = 32768; k < 33024; k += 4) for (size_t i; (i = s.find(" " + std::to_string(k) + "u")) != std::string::npos || (i = s.find("[" + std::to_string(k) + "u")) != std::string::npos;) s.replace(i + 1, 5, std::to_string(k - 384));
+        s.replace(s.find("shared_mem_u32[8256]"), 20, "shared_mem_u32[8192]");
+    }
+    // valeur du premier fil d'un groupe de 32 : sans elle les boucles d'attente ne finissent pas
+    static const std::regex premier("uint _[0-9]+ = subgroupBallotFindLSB\\(subgroupBallot\\((_[0-9]+)\\)\\);\\s*(shared_mem_u32\\[[^;]+?\\]) = subgroupBroadcast\\((_[0-9]+), [^;]*\\);\\s*(shared_mem_u32\\[[^;]+?\\]) = \\(subgroupBallot\\(\\1\\)\\.xy\\)\\.x;");
+    if (s.find("] = subgroupBroadcast(") != std::string::npos) s = std::regex_replace(s, premier, "{ $4 = 0u; barrier(); if ($1) { atomicOr($4, 1u << (gl_LocalInvocationIndex & 31u)); } barrier(); uint premier_ = $4; if ((gl_LocalInvocationIndex & 31u) == (premier_ == 0u ? 0u : uint(findLSB(premier_)))) { $2 = $3; } }");
     std::string o;
     for (size_t i = 0; i < s.size();) {
         const size_t f = std::min(s.find('\n', i), s.size() - 1) + 1;

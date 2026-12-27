@@ -621,7 +621,20 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
 #endif
     const DkPrimitive p = prim == 19 ? DkPrimitive_Quads : prim == 6 ? DkPrimitive_TriangleStrip : DkPrimitive_Triangles;
     if (op == 0x2D) { if (attendre) Barriere(); if (!Muet(8, mes.dessins)) NoterTravail(false, mes.dessins, vs->r.i.hash, ps ? ps->r.i.hash : 0), dkCmdBufDraw(cmd, p, w[0], instances, 0, 0); }
-    else {
+    else if (op == 0x24 || op == 0x25) {                                 // w : adresse des arguments, taille du tampon d'indices
+        const u64 args = w[0] | (u64)w[1] << 32;
+        const u32 t = type_index & 1 ? 4 : 2;
+        const DkGpuAddr ga = Gpu(args, 20), gi = op == 0x25 ? Gpu(base_index, w[2] * t) : 1;
+        if (!ga || !gi) { NonGere("dessin indirect hors de la mémoire placée"); return; }
+        LuParGpu(args, 20);
+        if (op == 0x25) LuParGpu(base_index, w[2] * t), dkCmdBufBindIdxBuffer(cmd, t == 4 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16, gi);
+        Lie("dessin indirect : arguments 0x%lx, indices 0x%lx, %u au plus", args, base_index, w[2]);
+        Barriere(true);                                              // les arguments sont lus par la file, pas par un shader
+        if (!Muet(8, mes.dessins)) {
+            NoterTravail(false, mes.dessins, vs->r.i.hash, ps ? ps->r.i.hash : 0);
+            if (op == 0x25) dkCmdBufDrawIndexedIndirect(cmd, p, ga); else dkCmdBufDrawIndirect(cmd, p, ga);
+        }
+    } else {
         const u32 t = type_index & 1 ? 4 : 2, n = op == 0x35 ? w[2] : w[3];
         const u64 a = base_index + (op == 0x35 ? (u64)w[1] * t : 0);
         const DkGpuAddr g = Gpu(a, n * t);

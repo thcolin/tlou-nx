@@ -469,7 +469,7 @@ static u32 en_cours;
 static u32 R[0x10000];
 static u8 constantes[0x10000];
 static u64 base_index;
-static u32 type_index, instances = 1, cbd[8], dbd;
+static u32 type_index, taille_index, instances = 1, cbd[8], dbd;
 static u64 base_indirecte;
 static u64 A(u32 b, u32 h) { return (u64)b | (u64)(h & 0xFFFF) << 32; }
 
@@ -537,6 +537,28 @@ static void Calcul(FileJeu* q, bool graphique, u32 x, u32 y, u32 z) {
 }
 static void Dessin(u32 op, const u32* p) { Respirer(); Dessiner(R, op, p, base_index, type_index, instances, cbd, dbd); taches++; }
 
+// Arguments en mémoire : {nombre, instances, premier indice, sommet de base, première instance}, sans le sommet de base s'il n'y a pas d'indices.
+static void Indirect(bool indices, u64 args, u32 reg_sommet, u32 reg_instance) {
+    if (!reg_sommet && !reg_instance) {
+        const u32 w[3] = {(u32)args, (u32)(args >> 32), taille_index};
+        return Dessin(indices ? 0x25 : 0x24, w);
+    }
+    // le jeu veut deux des arguments dans des registres du shader : le processeur doit les lire
+    if (EcritPar(args, 20) > seq_fini) NonGere("dessin indirect : arguments attendus du GPU"), AttendreFin();
+    const u32* m = Contigu(args, 20) ? (const u32*)Cpu(args) : nullptr;
+    if (!m) return;
+    armDCacheFlush((void*)m, 20);
+    u32 a[5];
+    memcpy(a, m, 20);
+    if (!a[0] || !a[1]) return;
+    if (reg_sommet && reg_sommet < 0x400) R[0x2C00 + reg_sommet] = indices ? a[3] : a[2];
+    if (reg_instance && reg_instance < 0x400) R[0x2C00 + reg_instance] = indices ? a[4] : a[3];
+    const u32 avant = instances, w[3] = {indices ? taille_index : a[0], a[2], a[0]};
+    instances = a[1];
+    Dessin(indices ? 0x35 : 0x2D, w);
+    instances = avant;
+}
+
 // Vrai : suite finie. Faux : arrêtée sur une attente. `ce` : moteur des constantes.
 static bool Avancer(FileJeu* q, Suite* f, bool graphique, bool ce, bool force) {
     while (f->p >= 0) {
@@ -575,7 +597,9 @@ static bool Avancer(FileJeu* q, Suite* f, bool graphique, bool ce, bool force) {
         case 0x2F: instances = p[0]; break;
         case 0x27: base_index = A(p[1] & ~1u, p[2]); Dessin(op, p); break;
         case 0x2D: case 0x35: Dessin(op, p); break;
-        case 0x24: case 0x25: case 0x2C: case 0x38: NonGere("dessin indirect 0x%02x", op); break;
+        case 0x13: taille_index = p[0]; break;
+        case 0x24: case 0x25: if (n >= 3 && base_indirecte) Indirect(op == 0x25, base_indirecte + p[0], p[1] & 0xFFFF, p[2] & 0xFFFF); break;
+        case 0x2C: case 0x38: if (n >= 5 && base_indirecte && p[3] <= 65536) for (u32 i = 0; i < p[3]; i++) Indirect(op == 0x38, base_indirecte + p[0] + (u64)i * (p[4] ? p[4] : op == 0x38 ? 20 : 16), p[1] & 0xFFFF, p[2] & 0xFFFF); break;
         case 0x15: if (p[3] & 1) Calcul(q, graphique, p[0], p[1], p[2]); break;
         case 0x16: NonGere("calcul indirect"); break;
         case 0x47: PoserEtiquette(A(p[1] & ~3u, p[2]), p[2] >> 29, p[3], n > 4 ? p[4] : 0, p[2] >> 24 & 3, q->irq); break;

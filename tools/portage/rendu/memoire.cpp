@@ -4,12 +4,21 @@
 #include "interne.h"
 NvAddressSpace* EspaceGpu(DkDevice d);
 
+// L'émulateur a deux emplois : le banc d'essai, sans moteur, où la mémoire est une seule réserve, et le moteur, qui place la sienne.
+static bool Banc() { return emulateur && !cfg.base; }
 Placement placements[NBLOCS];
 u32* pages[NBLOCS];
 u32 seq_ecriture = 1, seq_fini, seq_barriere;
 DkGpuAddr gpu_jeu;
 static u32* propres[NBLOCS];                                 // par page : numéro du dernier vidage
-u32 vidage = 1, epoque = 1;
+u32 vidage = 1, epoque = 1, tout_propre;
+u32 zones[NZONES];
+u8 zones_remises[NZONES];
+void Toucher(u64 a, u64 n) {
+    epoque++;
+    const u64 d = ((a & 0xFFFFFFFFFFull) - JEU) >> 16, f = ((a & 0xFFFFFFFFFFull) - JEU + n - 1) >> 16;
+    if (n && f < NZONES) for (u64 z = d; z <= f; z++) zones[z] = epoque;
+}
 
 bool OuvrirMemoire() {
     const Result r = nvAddressSpaceAlloc(EspaceGpu(dev), true, JEU_TAILLE, &gpu_jeu);
@@ -25,7 +34,7 @@ u8* rendu_test_reserver(uint64_t n) {
     if (!reserve) {
         static NvMap carte;
         if (!(reserve = (u8*)memalign(1 << BLOC, (u64)RESERVE << BLOC))) return nullptr;
-        if (emulateur) {
+        if (Banc()) {
             Result r = nvMapCreate(&carte, reserve, RESERVE << BLOC, 0x20000, NvKind_Pitch, true);
             if (R_SUCCEEDED(r)) r = nvAddressSpaceMapFixed(EspaceGpu(dev), nvMapGetHandle(&carte), true, NvKind_Pitch, gpu_jeu);
             if (R_FAILED(r)) Dire("[rendu] réserve refusée par le GPU : 0x%x", r);
@@ -39,7 +48,7 @@ u8* rendu_test_reserver(uint64_t n) {
     armDCacheFlush(m, (u64)k << BLOC);
     return m;
 }
-static DkGpuAddr AdresseBloc(u64 b) { return gpu_jeu + ((emulateur ? placements[b].vers - 1 : b) << BLOC); }
+static DkGpuAddr AdresseBloc(u64 b) { return gpu_jeu + ((Banc() ? placements[b].vers - 1 : b) << BLOC); }
 static bool Relier(u64 b) { // un bloc placé par le processeur, vu par le GPU
     Placement& p = placements[b];
     u8* c = Cpu(JEU + (b << BLOC));
@@ -52,10 +61,10 @@ static bool Relier(u64 b) { // un bloc placé par le processeur, vu par le GPU
 DkGpuAddr Gpu(u64 a, u32 n, bool ecrit) {
     const u64 b = NumBloc(a), f = NumBloc(a + std::max(n, 1u) - 1);
     if (b >= NBLOCS || f >= NBLOCS) return 0;
-    if (emulateur && !placements[b].vers && !ecrit) return 0;
+    if (Banc() && !placements[b].vers && !ecrit) return 0;
     for (u64 i = b; i <= f; i++) {
-        if (placements[i].gpu || (emulateur && !placements[i].vers && !ecrit)) continue;
-        if (ecrit && !Cpu(JEU + (i << BLOC))) {
+        if (placements[i].gpu || (Banc() && !placements[i].vers && !ecrit)) continue;
+        if ((ecrit || (emulateur && !Banc())) && !Cpu(JEU + (i << BLOC))) { // Ryujinx ne sait pas lire un trou
             if (cfg.placer) cfg.placer(JEU + (i << BLOC), 1u << BLOC);
             else if (!cfg.base) if (u8* m = rendu_test_reserver(1 << BLOC)) Placer(JEU + (i << BLOC), 1u << BLOC, m); // banc d'essai
         }
@@ -80,17 +89,32 @@ const VueJeu& VueDuJeu() {
     static u32 vu;
     if (!v.table) {
         Allouer(U_DIVERS, PAGES * 4, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, (u8**)&table_jeu, &v.table);
-        if (emulateur) v.vue = gpu_jeu, v.taille = RESERVE << BLOC;
+        if (Banc()) v.vue = gpu_jeu, v.taille = RESERVE << BLOC;
         else if (R_FAILED(nvAddressSpaceAlloc(EspaceGpu(dev), true, 4ull << 30, &v.vue))) NonGere("4 Gio d'adresses refusés pour les pointeurs du jeu");
-        for (u32 i = 0; i < PAGES; i++) table_jeu[i] = emulateur ? (RESERVE - 1) << BLOC : 0;
+        if (emulateur && !Banc() && Gpu(JEU + JEU_TAILLE - (8ull << BLOC), 1)) // un bloc à zéro au rang 0 : Ryujinx tombe sur une adresse non reliée
+            nvAddressSpaceMapFixed(EspaceGpu(dev), nvMapGetHandle(&placements[NBLOCS - 8].carte), true, NvKind_Pitch, v.vue);
+        for (u32 i = 0; i < PAGES; i++) table_jeu[i] = Banc() ? (RESERVE - 1) << BLOC : 0;
     }
     if (!table_jeu || vu == vidage) return v;                               // le jeu ne place pas de bloc au milieu d'un envoi
     vu = vidage;
+    if (cfg.blocs && v.figee) { // rien de neuf si aucun bloc ne s'est placé depuis
+        static u64 avant;
+        u64 h = 0;
+        const u64* q = (const u64*)(uintptr_t)(cfg.blocs + (JEU >> BLOC));
+        for (u32 i = 0; i < NBLOCS / 8; i++) h = (h ^ q[i]) * 0x100000001B3ull, h ^= h >> 32;
+        if (h == avant) return v;
+        avant = h;
+    }
     for (u32 b = 0; b < PAGES / PAR_BLOC; b++) {
         if (rang_de[b] || !Cpu(JEU + ((u64)b << BLOC)) || !Gpu(JEU + ((u64)b << BLOC), 1)) continue;
+        if (emulateur && !Banc() && v.figee) { // Ryujinx perd un tampon quand il s'agrandit sous une vue morcelée : elle ne bouge plus
+            Dire("[rendu] bloc 0x%x placé après la vue des pointeurs", (u32)((JEU >> BLOC) + b));
+            rang_de[b] = 0xFFFF;
+            continue;
+        }
         u32 o;
         u32 r = 1;
-        if (emulateur) o = (placements[b].vers - 1) << BLOC;
+        if (Banc()) o = (placements[b].vers - 1) << BLOC;
         else {
             while (r <= RANGS && rang_pris[r]) r++;
             if (r > RANGS || !v.vue || R_FAILED(nvAddressSpaceMapFixed(EspaceGpu(dev), nvMapGetHandle(&placements[b].carte), true, NvKind_Pitch, v.vue + ((u64)r << BLOC)))) { NonGere("bloc absent de la vue des pointeurs"); continue; }
@@ -99,19 +123,20 @@ const VueJeu& VueDuJeu() {
         for (u32 k = 0; k < PAR_BLOC; k++) table_jeu[b * PAR_BLOC + k] = o + (k << 18);
         rang_de[b] = (u16)r;
     }
+    v.figee = v.taille;
     return v;
 }
-void Placer(u64 a, u64 n, u8* cpu) { epoque++; for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].cpu = cpu + (i << BLOC); if (emulateur) for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].vers = (u32)((cpu - reserve) >> BLOC) + i + 1, placements[NumBloc(a) + i].gpu = true; }
+void Placer(u64 a, u64 n, u8* cpu) { Toucher(a, n); for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].cpu = cpu + (i << BLOC); if (Banc()) for (u64 i = 0; i < n >> BLOC; i++) placements[NumBloc(a) + i].vers = (u32)((cpu - reserve) >> BLOC) + i + 1, placements[NumBloc(a) + i].gpu = true; }
 void Retirer(u64 a, u64 n) {
-    epoque++;
+    Toucher(a, n);
     for (u64 b = NumBloc(a), f = NumBloc(a + n - 1); b <= f && f < NBLOCS; b++) {
         Placement& p = placements[b];
         if (rang_de[b]) {
             for (u32 k = 0; k < PAR_BLOC; k++) table_jeu[b * PAR_BLOC + k] = 0;
-            if (!emulateur) nvAddressSpaceUnmap(EspaceGpu(dev), vue_jeu.vue + ((u64)rang_de[b] << BLOC)), rang_pris[rang_de[b]] = false;
+            if (!Banc()) nvAddressSpaceUnmap(EspaceGpu(dev), vue_jeu.vue + ((u64)rang_de[b] << BLOC)), rang_pris[rang_de[b]] = false;
             rang_de[b] = 0;
         }
-        if (p.gpu && !emulateur) nvAddressSpaceUnmap(EspaceGpu(dev), AdresseBloc(b)), nvMapClose(&p.carte);
+        if (p.gpu && !Banc()) nvAddressSpaceUnmap(EspaceGpu(dev), AdresseBloc(b)), nvMapClose(&p.carte);
         p = {};
         free(pages[b]), pages[b] = nullptr;
     }
@@ -119,7 +144,7 @@ void Retirer(u64 a, u64 n) {
 void MarquerGpu(u64 a, u64 n, u32 seq) {
     if (!n) return;
     if (NumBloc(a) >= NBLOCS || NumBloc(a + n - 1) >= NBLOCS) return;
-    epoque++;
+    Toucher(a, n);
     a = (a & 0xFFFFFFFFFFull) - JEU;
     for (u64 p = a >> 12; p <= (a + n - 1) >> 12; p++) {
         u32*& t = pages[p >> 9];
@@ -140,7 +165,7 @@ u32 EcritPar(u64 a, u64 n) {
     return m;
 }
 void Propre(u64 a, u64 n) {
-    if (!n || reglages[R_CACHE_CPU].valeur != 1) return;
+    if (!n || !reglages[R_CACHE_CPU].valeur || tout_propre == vidage) return;
     if (NumBloc(a) >= NBLOCS || NumBloc(a + n - 1) >= NBLOCS) return;
     a = (a & 0xFFFFFFFFFFull) - JEU;
     { // presque toujours, tout est déjà vidé

@@ -167,6 +167,7 @@ void CopieDeSurface(Surface* de, Surface* vers) {
 // ---------------------------------------------------------------- textures
 static std::unordered_map<Cle, std::unique_ptr<Texture>, HachCle> textures;
 static u64 octets_textures;
+static u32 generation_textures = 1;                         // change quand une texture naît ou part
 static u32 Empreinte(u64 a, u32 n) { // une ligne de cache tous les 1/32 : voit un remplacement, pas une retouche d'un texel
     u64 h = n;
     const u32 pas = std::max(64u, n / 32) & ~63u;
@@ -222,7 +223,7 @@ static Texture* TextureDe(const ps4gnm::ImageDesc& im) {
     if (t && (image - t->verifie < 8 || t->derniere == image)) { t->derniere = image; return t.get(); }
     const ps4gnm::SurfaceDesc sd = im.ToSurfaceDesc(false);
     ps4gnm::SurfaceLayout sl;
-    if (!ps4gnm::ComputeSurfaceLayout(sd, &sl) || !Cpu(im.address)) { NonGere(Cpu(im.address) ? "disposition de texture" : "texture hors de la mémoire placée"); if (t) return t.get(); textures.erase(c); return nullptr; }
+    if (!ps4gnm::ComputeSurfaceLayout(sd, &sl) || !Cpu(im.address)) { NonGere(Cpu(im.address) ? "disposition de texture" : "texture hors de la mémoire placée"); if (t) return t.get(); (generation_textures++, textures.erase(c)); return nullptr; }
     Poste poste(P_TEXTURES);
     const u32 e = Empreinte(im.address, sl.total_size);
     if (t) {
@@ -231,8 +232,9 @@ static Texture* TextureDe(const ps4gnm::ImageDesc& im) {
         return t.get();
     }
     const u32 f = FormatDk(im.pixel.mtl_format);
-    if (!f) { textures.erase(c); return nullptr; }
+    if (!f) { (generation_textures++, textures.erase(c)); return nullptr; }
     t = std::make_unique<Texture>();
+    generation_textures++;
     const bool vol = im.type == ps4gnm::ImageType::Color3D;
     DkImageLayout la;
     const u64 budget = (u64)reglages[R_TEXTURES_MIO].valeur << 20;
@@ -253,7 +255,7 @@ static Texture* TextureDe(const ps4gnm::ImageDesc& im) {
         if (k == 2) break;
     }
     if (t->saut) mes.textures_reduites++;
-    if (!Loger(U_TEXTURES, (u32)dkImageLayoutGetSize(&la), &t->zone)) { NonGere("texture sans mémoire"); textures.erase(c); return nullptr; }
+    if (!Loger(U_TEXTURES, (u32)dkImageLayoutGetSize(&la), &t->zone)) { NonGere("texture sans mémoire"); (generation_textures++, textures.erase(c)); return nullptr; }
     dkImageInitialize(&t->image, &la, tas[t->zone.tas].bloc, t->zone.at);
     t->adresse = im.address, t->octets = sl.total_size, t->empreinte = e, t->verifie = t->derniere = image, t->generation = ++generation, t->niveaux = im.num_levels;
     octets_textures += t->zone.n;
@@ -372,7 +374,21 @@ static u32 SamplerNeuf(const u32 s[4], bool compare) {
     return it->second = nsamplers++;
 }
 
-void ImagesEcrites(u64 a, u64 n) { for (auto& [c, t] : textures) if (t && t->adresse < a + n && a < t->adresse + t->octets) t->verifie = (u32)mes.images - 100, generation_surfaces++; }
+void ImagesEcrites(u64 a, u64 n) {
+    struct Plage { u64 a, fin, plus_loin; Texture* t; };       // plus_loin : plus grande fin jusqu'ici
+    static std::vector<Plage> l;
+    static u32 vu;
+    if (vu != generation_textures) {
+        vu = generation_textures;
+        l.clear();
+        for (auto& [c, t] : textures) if (t) l.push_back({t->adresse, t->adresse + t->octets, 0, t.get()});
+        std::sort(l.begin(), l.end(), [](auto& x, auto& y) { return x.a < y.a; });
+        u64 m = 0;
+        for (auto& p : l) p.plus_loin = m = std::max(m, p.fin);
+    }
+    for (auto it = std::lower_bound(l.begin(), l.end(), a + n, [](auto& p, u64 v) { return p.a < v; }); it != l.begin() && (--it)->plus_loin > a;)
+        if (it->fin > a) it->t->verifie = (u32)mes.images - 100, generation_surfaces++;
+}
 void ImageSuivante() {
     static int avant[4] = {-1};
     const int ici[4] = {reglages[R_ECHELLE].valeur, reglages[R_OMBRES].valeur, reglages[R_COMPRESSION].valeur, 0};
@@ -390,7 +406,7 @@ void ImageSuivante() {
             const Zone z = it->second->zone;
             octets_textures -= z.n;
             Differer([z] { RendreZone(z); });
-            textures.erase(it);
+            textures.erase(it), generation_textures++;
             mes.textures_sorties++;
         }
     }

@@ -1,6 +1,7 @@
 // Une suite d'images capturée (capturer.sh, PS4_TLOU_FLUX=10) -> les shaders qu'elle demande, puis le fichier à rejouer.
 // Usage : empaqueter glsl  <flux> <dossier>            un GLSL par étage, à compiler par UAM ; lot/ pour les calculs regroupés
 //         empaqueter pack  <flux> <dossier> <sortie>   les étages compilés, lus par la bibliothèque de rendu
+//         <flux> peut aussi être un dossier de fichiers .gcn, les étages que le rendu a compilés sur place (rendu_repli)
 //         empaqueter suite <flux> <sortie>             les appels du jeu et la mémoire qu'ils lisent, lus par suite/principal.cpp
 #include <dirent.h>
 #include <sys/mman.h>
@@ -124,13 +125,30 @@ int main(int c, char** a) {
     std::vector<std::string> images;
     if (DIR* d = opendir(a[2])) { while (dirent* e = readdir(d)) if (!strncmp(e->d_name, "frame_", 6)) images.push_back(std::string(a[2]) + "/" + e->d_name); closedir(d); }
     std::sort(images.begin(), images.end(), [](auto& x, auto& y) { return x.size() != y.size() ? x.size() < y.size() : x < y; });
-    if (images.empty() || !ps4gnm_capture::ReadFile(images[0] + "/flux.bin", &flux)) return fprintf(stderr, "pas de flux\n"), 1;
+    std::vector<std::string> gardes;
+    if (images.empty()) if (DIR* d = opendir(a[2])) { while (dirent* e = readdir(d)) if (strstr(e->d_name, ".gcn")) gardes.push_back(std::string(a[2]) + "/" + e->d_name); closedir(d); }
+    std::sort(gardes.begin(), gardes.end());
+    if (gardes.empty()) if (images.empty() || !ps4gnm_capture::ReadFile(images[0] + "/flux.bin", &flux)) return fprintf(stderr, "pas de flux\n"), 1;
     for (size_t i = 0; i + 32 <= flux.size();) { uint32_t h[8]; memcpy(h, &flux[i], 32); if (i + 32 + h[3] > flux.size()) break; recs.push_back({h[1], h[2], h[3], h[4] | (uint64_t)h[5] << 32, i + 32}); i += 32 + h[3]; }
     if (!strcmp(a[1], "suite")) return Suite(a[3]);
     mem = (uint8_t*)mmap(nullptr, kSpan, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     ProfilMaxwell(&prof);
     gcn_set_log_level(5);
     size_t r = 0, npasses = 0;
+    for (auto& g : gardes) {
+        std::vector<uint8_t> d;
+        uint32_t h[2] = {};
+        if (ps4gnm_capture::ReadFile(g, &d) && d.size() >= 8) memcpy(h, d.data(), 8);
+        const size_t de = 8 + (size_t)h[0] * 8;
+        Etage* e = new Etage;
+        char m[300] = "fichier tronqué";
+        if (h[0] > 256 || d.size() != de + h[1] || gcn_shader_deserialize(&d[de], h[1], kBase, &e->sh, m, sizeof m) != GCN_OK) { fprintf(stderr, "%s : %s\n", g.c_str(), m); return 1; }
+        Lister(*e);
+        const uint32_t* t = (const uint32_t*)&d[8];
+        e->taille_max.assign(t, t + h[0]), e->pas.assign((const int32_t*)t + h[0], (const int32_t*)t + 2 * h[0]);
+        e->num = (int)etages.size();
+        etages.push_back(e);
+    }
     for (auto& dir : images) {
         ps4gnm_capture::FrameRec image;
         std::string err;

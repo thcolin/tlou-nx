@@ -24,9 +24,12 @@ extern "C" bool AttendreFence(DkFence* f, s32 us);
 bool FileEnErreur(DkQueue q);
 std::mutex m_queue;                                // la file de deko3d : le fil de rendu s'en sert, le fil de fin la vérifie
 TravailVu travail_vu;
+static TravailVu travaux[16384];                 // les derniers lancés
+static u32 ntravaux;
+void NoterTravail(bool calcul, u32 numero, u32 a, u32 b) { travaux[ntravaux++ % std::size(travaux)] = travail_vu = {calcul, numero, a, b}; }
 u32 dernier_lot;
 const char *rendu_pack, *rendu_repli;
-Reglage reglages[R_NOMBRE] = {{"echelle", 750}, {"tissu", 1}, {"ombres", 0}, {"ao", 0}, {"effets", 0}, {"lisser", 1}, {"agrandir", 2}, {"compression", 1}, {"textures_mio", 220}, {"cache_cpu", 1}, {"barrieres", 0}, {"directs", 0}, {"egalite", 0}, {"zcull", 1}, {"postes", 0}};
+Reglage reglages[R_NOMBRE] = {{"echelle", 750}, {"tissu", 0}, {"ombres", 0}, {"ao", 0}, {"effets", 0}, {"lisser", 1}, {"agrandir", 2}, {"compression", 1}, {"textures_mio", 220}, {"cache_cpu", 1}, {"barrieres", 0}, {"directs", 0}, {"egalite", 0}, {"zcull", 1}, {"postes", 0}, {"tissu_pas", 0}};
 u32 calculs_envoi;
 u64 poste_t[P_NOMBRE], poste_h;
 int poste_ici = P_ATTENTE;
@@ -87,28 +90,49 @@ extern "C" Result __real_errorApplicationCreate(ErrorApplicationConfig* c, const
 extern "C" Result __wrap_errorApplicationCreate(ErrorApplicationConfig* c, const char* a, const char* b) { Trace("FENÊTRE %s | %s", a, b); return __real_errorApplicationCreate(c, a, b); }
 #endif
 static u64 octets[6];
+static u8* reserve[2];                           // émulateur seulement
+static u64 pris[2];
+static std::vector<std::pair<u8*, u64>> rendus[2];
+static std::unordered_map<DkMemBlock, u8*> porteurs;
 DkMemBlock Allouer(int usage, u64 n, u32 drapeaux, u8** c, DkGpuAddr* g) {
     n = (n + 0xFFF) & ~0xFFFull;
     DkMemBlockMaker m;
     dkMemBlockMakerDefaults(&m, dev, (u32)n);
     m.flags = drapeaux;
+    // deko3d s'arrête quand il ne trouve pas de mémoire : on la prend avant lui, et l'appelant se passe d'image
+    u8* m0 = nullptr;
     if (emulateur) { // Ryujinx recopie des images vers la mémoire en débordant : loin du tas, et les images loin du reste
-        static u8* reserve[2];
-        static u64 pris[2];
         const int i = drapeaux & DkMemBlockFlags_Image ? 1 : 0;
-        const u64 t = i ? 640ull << 20 : 128ull << 20;
+        const u64 t = i ? 640ull << 20 : 128ull << 20, k = (n + 0x1FFFF) & ~0x1FFFFull;
         if (!reserve[i]) reserve[i] = (u8*)memalign(2 << 20, t);
-        if (reserve[i] && pris[i] + n <= t) m.storage = reserve[i] + pris[i], pris[i] += (n + 0x1FFFF) & ~0x1FFFFull;
+        for (auto it = rendus[i].begin(); it != rendus[i].end() && !m0; ++it) if (it->second == k) { m0 = it->first, rendus[i].erase(it); break; }
+        if (!m0 && reserve[i] && pris[i] + k <= t) m0 = reserve[i] + pris[i], pris[i] += k;
     }
+    if (!m0) m0 = (u8*)memalign(0x1000, n);
+    if (!m0) {
+        static u32 dits;
+        if (dits++ < 8) { const struct mallinfo q = mallinfo(); Dire("[rendu] plus de mémoire pour %lu Kio, usage %d ; tas %zu Kio pris, %zu Kio rendus", n >> 10, usage, (size_t)q.uordblks >> 10, (size_t)q.fordblks >> 10); }
+        return nullptr;
+    }
+    m.storage = m0;
     DkMemBlock b = dkMemBlockCreate(&m);
-    if (!b) { NonGere("plus de mémoire pour %lu Kio", n >> 10); return nullptr; }
+    if (!b) { NonGere("bloc de %lu Kio refusé", n >> 10); return nullptr; }
+    porteurs[b] = m0;
     if (c) *c = drapeaux & DkMemBlockFlags_CpuAccessMask ? (u8*)dkMemBlockGetCpuAddr(b) : nullptr;
     if (g) *g = dkMemBlockGetGpuAddr(b);
     octets[usage] += n;
     Trace("bloc %d %lu Kio cpu %p gpu %lx", usage, n >> 10, dkMemBlockGetCpuAddr(b), dkMemBlockGetGpuAddr(b));
     return b;
 }
-void Rendre(int usage, DkMemBlock b) { octets[usage] -= dkMemBlockGetSize(b); dkMemBlockDestroy(b); }
+void Rendre(int usage, DkMemBlock b) {
+    const u64 n = dkMemBlockGetSize(b);
+    u8* m = porteurs[b];
+    porteurs.erase(b);
+    octets[usage] -= n;
+    dkMemBlockDestroy(b);
+    for (int i = 0; i < 2; i++) if (reserve[i] && m >= reserve[i] && m < reserve[i] + pris[i]) { rendus[i].push_back({m, (n + 0x1FFFF) & ~0x1FFFFull}); return; }
+    free(m);
+}
 
 // ---------------------------------------------------------------- envois
 struct Etiquette { u64 a; u32 type, bas, haut, irq; bool interruption; };
@@ -118,6 +142,7 @@ struct Envoi {
     u64 anneau;
     std::string etat;                              // ce qu'il lie, en mode travail par travail
     TravailVu vu;                                  // le dernier dessin ou calcul
+    u32 premier = 0, dernier = 0;                  // ses travaux
     DkCmdBuf c, trous;
     DkFence fin;
     std::vector<Etiquette> etiquettes;
@@ -318,6 +343,8 @@ void Soumettre() {
     m_queue.unlock();
     listes.clear();
     if (pas_a_pas) ici->etat = std::move(etat_lie), etat_lie.clear();
+    static u32 deja;
+    ici->premier = deja, ici->dernier = deja = ntravaux;
     ici->vu = travail_vu, ici->seq = seq_ecriture, ici->anneau = tete, seq_barriere = seq_ecriture;
     if (ici->image) presents++;
     mes.envois++;
@@ -371,6 +398,18 @@ static void Panne(Envoi* e) {                       // sur le second fil
     CausePanne(file_gpu, cause, sizeof cause);
     pannes++;
     Dire("[rendu] PANNE DU GPU %u : image %lu, envoi %u, %s%s %u, shaders %08x %08x ; %s", pannes, mes.images, e->numero, pas_a_pas ? "" : "au plus tard ", e->vu.calcul ? "calcul" : "dessin", e->vu.numero, e->vu.a, e->vu.b, cause);
+    std::string l;                                 // tout ce que cet envoi a lancé, dans l'ordre : le fautif en est
+    for (u32 i = e->dernier - e->premier > 2048 ? e->dernier - 2048 : e->premier; i != e->dernier;) {
+        const TravailVu& t = travaux[i % std::size(travaux)];
+        u32 n = 1;
+        for (; i + n != e->dernier; n++) if (const TravailVu& u = travaux[(i + n) % std::size(travaux)]; u.calcul != t.calcul || u.a != t.a || u.b != t.b) break;
+        char b[64];
+        snprintf(b, sizeof b, t.calcul ? t.b ? " lot%u %08x" : " c%u %08x" : " d%u %08x+%08x", t.numero, t.a, t.b);
+        l += b;
+        if (n > 1) l += " x" + std::to_string(n);
+        i += n;
+        if (l.size() > 300 || i == e->dernier) Dire("[rendu]   lancés :%s", l.c_str()), l.clear();
+    }
     for (size_t i = 0; i < e->etat.size();) { const size_t f = e->etat.find('\n', i); Dire("    %s", e->etat.substr(i, f - i).c_str()); i = f == std::string::npos ? f : f + 1; }
     if (pas_a_pas) { std::lock_guard l(m_journal); fautes.push_back({e->vu.calcul, e->vu.a, e->vu.b}); }
     file_perdue = true;
@@ -418,7 +457,7 @@ struct Suite { Cadre c[PROFONDEUR]; int p = -1; };
 struct Tache {
     Suite de, ce;
     u64 lecture = 0; u32 position = 0;
-    bool presente = false, vu = false; u64 ecran = 0;
+    bool presente = false, vu = false, suite = false; u64 ecran = 0; // suite : même appel du jeu que la tâche d'avant
     void (*atteint)(void*) = nullptr, (*affiche)(void*) = nullptr; void* donnee = nullptr;
 };
 struct FileJeu { std::deque<Tache> t; u32 ce = 0, dc = 0, irq = 0; u64 attente = 0; u32 cs[0x100] = {}; u64 indirect = 0; };
@@ -601,7 +640,13 @@ static void ImageFinie() {
 static bool Executer(FileJeu* q, Tache* t, bool graphique, bool force) {
     Poste poste(P_PAQUETS);
     PrendreEcrites();
-    if (!t->vu) t->vu = true, vidage++, epoque++;           // le jeu a pu réécrire ses tables depuis l'envoi d'avant
+    if (!t->vu) {
+        t->vu = true;
+        if (!t->suite) {
+            vidage++, epoque++;
+            if (reglages[R_CACHE_CPU].valeur == 2 && graphique && !t->presente) svcFlushEntireDataCache(), tout_propre = vidage;
+        }
+    }           // le jeu a pu réécrire ses tables depuis l'envoi d'avant
     if (graphique) {
         for (;;) {
             const bool ce = Avancer(q, &t->ce, true, true, force);
@@ -619,6 +664,7 @@ static bool Executer(FileJeu* q, Tache* t, bool graphique, bool force) {
     } else if (graphique && taches) Soumettre();
     return true;
 }
+static bool GpuOccupe() { std::lock_guard l(m_fin); for (auto& p : partis) if (!p->fini) return true; return false; }
 static void Boucle(void*) {
     static double cpu;
     u64 progres = 0;                                // dernière tâche finie, toutes files confondues
@@ -631,7 +677,7 @@ static void Boucle(void*) {
             if (q->t.empty()) continue;
             Tache* t = &q->t.front();
             const u64 h = armGetSystemTick();
-            const bool force = q->attente && Ms(h - std::max(q->attente, progres)) > 2000; // plus personne n'avance
+            const bool force = q->attente && Ms(h - std::max(q->attente, progres)) > (emulateur ? 60000 : 10000) && !GpuOccupe(); // plus personne n'avance, et aucune étiquette n'est en route
             l.unlock();
             attente_ms = 0;
             const bool ok = Executer(q, t, i == GRAPHIQUE, force);
@@ -696,6 +742,7 @@ int rendu_init(const RenduConfig* c) {
     if (!(bloc_anneau = Allouer(U_ANNEAU, taille_anneau, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, &cpu_anneau, &gpu_anneau)) || !Allouer(U_DIVERS, 4096, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, (u8**)&reperes, &gpu_reperes)) return -3;
     Commencer();
     OuvrirImages();
+    if (!rendu_repli && access("sdmc:/switch/tlou/manquants", F_OK) == 0) rendu_repli = "sdmc:/switch/tlou/manquants";
     if (!OuvrirPack(rendu_pack ? rendu_pack : "sdmc:/switch/tlou/shaders.rnd")) Dire("[rendu] pas de shaders compilés d'avance");
     OuvrirDessins();
     if (!OuvrirEcran()) return -4;
@@ -729,7 +776,7 @@ void rendu_memoire_ecrite(uint64_t a, uint64_t n) {
     ecrites.push_back({a, n});
 }
 void rendu_graphique(uint32_t nombre, const uint64_t* dcb, const uint32_t* dn, const uint64_t* ccb, const uint32_t* cn) {
-    for (u32 i = 0; i < nombre; i++) { Tache t; Remplir(&t.de, dcb[i], dn[i] / 4); if (ccb && cn) Remplir(&t.ce, ccb[i], cn[i] / 4); Ajouter(GRAPHIQUE, std::move(t), 0x40); }
+    for (u32 i = 0; i < nombre; i++) { Tache t; Remplir(&t.de, dcb[i], dn[i] / 4); if (ccb && cn) Remplir(&t.ce, ccb[i], cn[i] / 4); t.suite = i > 0; Ajouter(GRAPHIQUE, std::move(t), 0x40); }
 }
 void rendu_calcul(const RenduCalcul* c) { Tache t; Remplir(&t.de, c->adresse, c->mots); t.lecture = c->lecture, t.position = c->position; Ajouter((int)c->file, std::move(t), c->tuyau); }
 void rendu_ecrans(uint32_t, uint32_t, const RenduEcran*) {}

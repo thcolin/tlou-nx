@@ -2,9 +2,9 @@
 # make            tlou-suite.nro ; make DEBUG=1 : deko3d avec vérifications ; DEBUG=1 MESURE=1 : outils de mise au point, deko3d sans vérifications
 ,:=,
 include $(DEVKITPRO)/libnx/switch_rules
-APP_TITLE := TLOU essai 8
+APP_TITLE := TLOU essai 9
 APP_AUTHOR := thcolin
-APP_VERSION := 8
+APP_VERSION := 9
 R := /r/portage/rendu
 NOM := tlou-suite$(if $(DEBUG),-debug)
 O := obj$(if $(DEBUG),-debug)
@@ -21,6 +21,7 @@ $(NOM).nro: $(NOM).elf $(NOM).nacp
 	elf2nro $< $@ --icon=$(LIBNX)/default_icon.jpg --nacp=$(NOM).nacp
 $(NOM).elf: $(OBJ)
 	$(CXX) $(LDFLAGS) $^ /t/librendu-tiers.a -L$(PORTLIBS)/lib -L$(LIBNX)/lib -ldeko3d$(if $(DEBUG),$(if $(MESURE),,d)) -lz -lnx -lm -o $@
+	perl $(R)/switch/sans-gcs.pl $@
 $(O)/%.dksh: $(R)/shaders/%
 	@mkdir -p $(O)
 	uam -s $(patsubst .%,%,$(suffix $*)) -o $@ $<

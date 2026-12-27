@@ -28,21 +28,32 @@ u32 __nx_applet_exit_mode = 0;
 }
 extern bool emulateur;
 #define DOSSIER "sdmc:/switch/tlou-suite/"
-#define ESSAI 8
-#define TITRE "TLOU essai 8"
-#define JOURNAL "journal-essai8.txt"
+#define ESSAI 9
+#define TITRE "TLOU essai 9"
+#define JOURNAL "journal-essai9.txt"
 static u64 t_debut;
 static double Ms(u64 t) { return t * 1000.0 / armGetSystemTickFreq(); }
+// Le journal du fil de rendu attend ici : une écriture sur la carte lui coûterait des centaines de millisecondes.
+static Mutex m_journal;
+static std::string en_attente;
+static void Vidanger() { // m_journal pris
+    if (g_gow3_log_file && !en_attente.empty()) fwrite(en_attente.data(), 1, en_attente.size(), g_gow3_log_file), gow3_log_flush(), en_attente.clear();
+}
+static void Ligne(const char* l, bool ecrire) {
+    char t[32];
+    snprintf(t, sizeof t, "[%8.2f] ", Ms(armGetSystemTick() - t_debut) / 1000);
+    mutexLock(&m_journal);
+    en_attente += t, en_attente += l, en_attente += '\n';
+    if (ecrire) Vidanger();
+    mutexUnlock(&m_journal);
+}
 static void Dire(const char* f, ...) {
-    static Mutex m;
     char b[600];
     va_list a;
     va_start(a, f);
     vsnprintf(b, sizeof b, f, a);
     va_end(a);
-    mutexLock(&m);
-    if (g_gow3_log_file) { fprintf(g_gow3_log_file, "[%8.2f] %s\n", Ms(armGetSystemTick() - t_debut) / 1000, b); gow3_log_flush(); }
-    mutexUnlock(&m);
+    Ligne(b, true);
 }
 // deko3d et libnx s'arrêtent d'eux-mêmes sur une erreur, sans rien dire : on passe avant (option --wrap de l'éditeur de liens).
 static void Tomber(const char* quoi, u32 code, void* depuis);
@@ -82,7 +93,7 @@ static void Finir(const char* phrase) { // le journal est écrit : l'écran, pui
     }
     svcExitProcess();
 }
-static FILE* JournalPlantage() { if (!g_gow3_log_file) g_gow3_log_file = fopen(DOSSIER JOURNAL, "a"); return g_gow3_log_file; }
+static FILE* JournalPlantage() { if (!g_gow3_log_file) g_gow3_log_file = fopen(DOSSIER JOURNAL, "a"); Vidanger(); return g_gow3_log_file; }
 static void Tomber(const char* quoi, u32 code, void* depuis) {
     char m[160];
     snprintf(m, sizeof m, "%s s'est arrêté lui-même, code 0x%x%s.", quoi, code, rendu_test_pannes() ? ", après une panne du GPU" : "");
@@ -332,17 +343,17 @@ static bool Profil() {
 }
 struct Essai { const char *nom, *cle; int valeur; const char* cle2; int valeur2; };
 static const Essai essais[] = {
-    {"réglage par défaut", nullptr, 0, nullptr, 0},
+    {"réglage par défaut, tissu figé", nullptr, 0, nullptr, 0},
     {"avec le temps par poste", "postes", 1, nullptr, 0},
-    {"tissu figé", "tissu", 0, nullptr, 0},
-    {"tissu une image sur deux", "tissu", 2, nullptr, 0},
-    {"avec occlusion ambiante", "ao", 1, nullptr, 0},
+    {"tissu : 1 pas par image", "tissu", 1, "tissu_pas", 1},
+    {"tissu : 2 pas par image", "tissu", 1, "tissu_pas", 2},
+    {"tissu : 3 pas, comme le jeu à 30 images/s", "tissu", 1, "tissu_pas", 3},
+    {"tissu : 2 pas, une image sur deux", "tissu", 2, "tissu_pas", 2},
     {"avec les effets de fin", "effets", 1, nullptr, 0},
-    {"1280x720", "echelle", 1000, nullptr, 0},
-    {"textures : 160 Mio au plus", "textures_mio", 160, nullptr, 0},
     {"sommets calculés tout de suite, un par un", "directs", 1, nullptr, 0},
+    {"cache vidé d'un bloc par le noyau", "cache_cpu", 2, nullptr, 0}, // en dernier : le système peut le refuser
 };
-static int Defaut(const char* c) { return !strcmp(c, "tissu") ? 1 : !strcmp(c, "echelle") ? 750 : !strcmp(c, "textures_mio") ? 220 : 0; }
+static int Defaut(const char* c) { return !strcmp(c, "echelle") ? 750 : !strcmp(c, "textures_mio") ? 220 : !strcmp(c, "cache_cpu") ? 1 : 0; }
 
 int main(int, char**) {
     t_debut = armGetSystemTick();
@@ -362,7 +373,8 @@ int main(int, char**) {
     }
     nx_clock_tick(nullptr, 0);
     rendu_pack = DOSSIER "shaders.rnd";
-    const RenduConfig c{nullptr, nullptr, nullptr, [](u32) {}, [](const char* l) { Dire("%s", l); }, 1};
+    if (access(DOSSIER "manquants", F_OK) == 0) rendu_repli = DOSSIER "manquants";
+    const RenduConfig c{nullptr, nullptr, nullptr, [](u32) {}, [](const char* l) { Ligne(l, false); }, 1};
     int r = rendu_init(&c);
     Dire("rendu_init : %d", r);
     bool ok = !r && (releve = (u8*)malloc(1280 * 720 * 4));
@@ -412,6 +424,7 @@ int main(int, char**) {
             snprintf(l1, sizeof l1, "Essai %zu sur %zu : %s", e + 1, std::size(essais), x.nom);
             Bandeau(l1, "Ne touche à rien : TERMINÉ s'affichera à la fin.", (e + 1.f) / (std::size(essais) + 1));
             if (x.cle) rendu_regler(x.cle, x.valeur);
+            if (x.cle2) rendu_regler(x.cle2, x.valeur2);
             ok = Passer(nullptr, -1, nullptr, nullptr); // les surfaces se remplissent
             if (!ok) break;
             char n[96];
@@ -423,7 +436,7 @@ int main(int, char**) {
             if (b.n) b.cpu /= b.n, b.gpu /= b.n, b.cache /= b.n;
             RenduMesures m;
             rendu_mesures(&m);
-            Dire("RÉSULTAT %2zu %-50s GPU %6.2f ms (pire %6.2f), processeur %6.2f dont cache %5.2f ; %u Mio ; horloges %u/%u/%u", e + 1, x.nom, b.gpu, b.pire, b.cpu, b.cache, m.mio[0] + m.mio[1] + m.mio[2] + m.mio[3] + m.mio[4] + m.mio[5], nx_clock_get_mhz(0), nx_clock_get_mhz(1), nx_clock_get_mhz(2));
+            Dire("RÉSULTAT %2zu %-50s GPU %6.2f ms (pire %6.2f), processeur %6.2f dont cache %5.2f ; %u Mio ; %u tissus par image ; horloges %u/%u/%u", e + 1, x.nom, b.gpu, b.pire, b.cpu, b.cache, m.mio[0] + m.mio[1] + m.mio[2] + m.mio[3] + m.mio[4] + m.mio[5], m.tissus, nx_clock_get_mhz(0), nx_clock_get_mhz(1), nx_clock_get_mhz(2));
             if (b.n && x.cle && !strcmp(x.cle, "postes")) {
                 std::string l;
                 char k[60];
@@ -432,6 +445,7 @@ int main(int, char**) {
             }
             if (!e && ok) ok = Profil();                // tôt : un plantage plus loin ne le perd pas
             if (x.cle) rendu_regler(x.cle, Defaut(x.cle));
+            if (x.cle2) rendu_regler(x.cle2, Defaut(x.cle2));
         }
     }
     char fin[300];

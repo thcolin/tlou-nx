@@ -3,6 +3,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <deque>
+#include <regex>
 #include <sys/stat.h>
 #include "interne.h"
 #include "commun/glsl.h"
@@ -13,7 +14,7 @@ extern "C" __attribute__((weak)) void gow3_uam_set_ldg(int);
 struct Permutation { std::unique_ptr<Compile> c; const Entree* pack; bool lue; };
 struct Prog { std::vector<Permutation> l; std::unordered_map<u64, Compile*> memo; };
 static std::unordered_map<u64, Prog> progs;                       // hachage << 3 | stade
-struct Place_ { u64 hachage; const u8* pied; Prog* prog; };
+struct Place_ { u64 hachage; const u8* pied; Prog* prog; u64 cle[2]; Compile* trouve[2]; };   // cle : les deux derniers choix
 static std::unordered_map<u64, Place_> par_adresse;               // adresse du programme << 3 | stade
 static std::vector<Entree> entrees;
 static FILE* pack;
@@ -103,6 +104,12 @@ static bool Lire(Permutation& p, u64 code) { // la description et le programme, 
     if (t.lot) p.c->lot = LireEtage(&d[no + t.etage], t.lot);
     char m[200] = "";
     if (gcn_shader_deserialize(d.data(), t.objet, code, (gcn_shader**)&p.c->objet, m, sizeof m) != GCN_OK) { NonGere("description refusée : %s", m); p.c.reset(); return false; }
+    if (p.c->lot) p.c->lot->objet = p.c->objet;     // mêmes tables
+    return true;
+}
+bool TablesDe(const Compile& e, const u32* ud, bool (*lire)(void*, u64, void*, u64), u32* plat) {
+    if (!e.objet) return false;
+    gcn_shader_build_flatbuf((const gcn_shader*)e.objet, ud, lire, nullptr, plat, e.r.i.plat); // faux : une lecture hors de la mémoire, laissée à zéro
     return true;
 }
 bool OuvrirPack(const char* chemin) {
@@ -120,6 +127,49 @@ bool OuvrirPack(const char* chemin) {
 }
 
 // ---------------------------------------------------------------- repli
+// Ryujinx rend NaN là où FMNMX rend l'autre opérande, et lavapipe a des sous-groupes de 4 : même réécriture que pour le pack de l'émulateur.
+static void PourRyujinx(std::string& s) {
+    static const char repere[] = "#define GOW3_FMZ 1\n", sur[] = R"(#define GOW3_FMZ 1
+bool ennan(float a) { return (floatBitsToUint(a) & 2147483647u) > 2139095040u; }
+float tmax(float a, float b) { return ennan(a) ? b : ennan(b) ? a : max(a, b); }
+float tmin(float a, float b) { return ennan(a) ? b : ennan(b) ? a : min(a, b); }
+float tclamp(float a, float b, float c) { return tmin(tmax(a, b), c); }
+int tmax(int a, int b) { return max(a, b); }
+uint tmax(uint a, uint b) { return max(a, b); }
+int tmin(int a, int b) { return min(a, b); }
+uint tmin(uint a, uint b) { return min(a, b); }
+int tclamp(int a, int b, int c) { return clamp(a, b, c); }
+uint tclamp(uint a, uint b, uint c) { return clamp(a, b, c); }
+)";
+    static const std::regex bornes("\\b(max|min|clamp)\\("), un("(shared_mem_u32\\[.+?\\]) = uint\\(subgroupAny\\((\\w+)\\)\\);"), tous("(shared_mem_u32\\[.+?\\]) = \\(subgroupBallot\\((.+?)\\)\\.xy\\)\\.x;");
+    std::string o;
+    for (size_t i = 0; i < s.size();) {
+        const size_t f = std::min(s.find('\n', i), s.size() - 1) + 1;
+        std::string l = std::regex_replace(s.substr(i, f - i), bornes, "t$1(");
+        if (l.find("shared_mem_u32[") != std::string::npos && l.find("subgroup") != std::string::npos) {
+            l = std::regex_replace(l, un, "{ $1 = 0u; barrier(); if ($2) { atomicOr($1, 1u); } }");
+            l = std::regex_replace(l, tous, "{ $1 = 0u; barrier(); if ($2) { atomicOr($1, 1u << (gl_LocalInvocationIndex & 31u)); } }");
+        }
+        o += l, i = f;
+    }
+    if (const size_t p = o.find(repere); p != std::string::npos && o != s) o.replace(p, sizeof repere - 1, sur), s = std::move(o);
+}
+// Ce qui manque au pack se garde dans le dossier rendu_repli : « empaqueter » en fait un pack, sur le Mac.
+static void Garder(const Etage& e) {
+    void* o = nullptr;
+    size_t t = 0;
+    if (gcn_shader_serialize(e.sh, &o, &t) != GCN_OK) return;
+    u32 cle = 0;                                    // une description par permutation
+    for (size_t i = 0; i < t; i++) cle = (cle ^ ((const u8*)o)[i]) * 16777619u;
+    char n[256];
+    snprintf(n, sizeof n, "%s/%08x-%08x.gcn", rendu_repli, (u32)e.info.pgm_hash, cle);
+    if (FILE* f = access(n, F_OK) ? fopen(n, "wb") : nullptr) {
+        const u32 h[2] = {(u32)e.buf.size(), (u32)t};
+        fwrite(h, 4, 2, f), fwrite(e.taille_max.data(), 4, h[0], f), fwrite(e.pas.data(), 4, h[0], f), fwrite(o, 1, t, f);
+        fclose(f);
+    }
+    gcn_free(o);
+}
 struct Commande { u64 cle_prog, code; Etage* e; u64 memo; };
 static std::mutex m_repli;
 static std::condition_variable c_repli;
@@ -135,7 +185,10 @@ static void Compiler(void*) {
         std::vector<u8> d;
         char m[300] = "";
         size_t n = 0;
-        if (VersGlsl(*c.e)) if (void* k = gow3_uam_compile(c.e->info.sw_stage == GCN_SW_VERTEX ? 0 : c.e->info.sw_stage == GCN_SW_FRAGMENT ? 4 : 5, c.e->glsl.c_str(), &n, m, sizeof m)) { d = Serrer(*c.e, k, n); free(k); }
+        if (rendu_repli) Garder(*c.e);
+        const bool traduit = VersGlsl(*c.e);
+        if (traduit && emulateur) PourRyujinx(c.e->glsl);
+        if (traduit) if (void* k = gow3_uam_compile(c.e->info.sw_stage == GCN_SW_VERTEX ? 0 : c.e->info.sw_stage == GCN_SW_FRAGMENT ? 4 : 5, c.e->glsl.c_str(), &n, m, sizeof m)) { d = Serrer(*c.e, k, n); free(k); }
         if (d.empty()) Dire("[rendu] shader %08lx refusé : %s %s", (unsigned long)c.e->info.pgm_hash, c.e->erreur.c_str(), m);
         std::lock_guard l(m_repli);
         faits.push_back({c, std::move(d)});
@@ -211,12 +264,15 @@ Compile* EtagePour(const u32* regs, int stade) {
     u32 ud[16];
     gcn_stage_from_regs(regs, 0xD000, hw, &code, ud);
     if (!code) return nullptr;
-    auto [it, neuf] = par_adresse.emplace(code << 3 | stade, Place_{});
-    Place_& a = it->second;
+    static struct { u64 cle; Place_* p; } proches[2048];           // les nœuds de la table ne bougent pas
+    auto& pr = proches[(code >> 8 ^ code >> 19 ^ stade) & 2047];
+    bool neuf = false;
+    if (pr.cle != (code << 3 | stade)) { auto [it, n] = par_adresse.emplace(code << 3 | stade, Place_{}); pr = {code << 3 | stade, &it->second}, neuf = n; }
+    Place_& a = *pr.p;
     if (neuf || !a.pied || memcmp(a.pied, &a.hachage, 4)) { // le jeu charge un autre programme à la même adresse
         u32 n;
         u64 h;
-        a.pied = nullptr;
+        a.pied = nullptr, a.trouve[0] = a.trouve[1] = nullptr;
         if (!gcn_find_binary_info(LireJeu, nullptr, code, &n, &h)) { NonGere("programme sans pied de page"); return nullptr; }
         a.hachage = h, a.prog = &progs[h << 3 | stade];
         // la signature OrbShdr suit le code, le hachage est 16 octets après elle : ces 4 octets suffisent ensuite à reconnaître le programme
@@ -246,7 +302,9 @@ Compile* EtagePour(const u32* regs, int stade) {
     u64 cle = 0;
     if (base) {
         cle = CleSpec(*base, ud, Aplatir(*base, ud, stade), g.empreinte);
-        if (auto m = p.memo.find(cle); m != p.memo.end()) return m->second;
+        for (int k = 0; k < 2; k++) if (a.trouve[k] && a.cle[k] == cle) return a.trouve[k];
+        const auto rendre = [&](Compile* c) { a.cle[1] = a.cle[0], a.trouve[1] = a.trouve[0], a.cle[0] = cle, a.trouve[0] = c; return c; };
+        if (auto m = p.memo.find(cle); m != p.memo.end()) return rendre(m->second);
         for (auto& q : p.l) if (Lire(q, code) && q.c->objet && gcn_shader_is_compatible((gcn_shader*)q.c->objet, ud, &rt, LireJeu, nullptr)) return p.memo[cle] = q.c.get();
     } else if (auto m = p.memo.find(cle); m != p.memo.end()) return m->second;
     p.memo[cle] = nullptr;

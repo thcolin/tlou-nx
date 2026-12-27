@@ -75,7 +75,7 @@ static inline bool srt_executer(const uint32_t* p, uint32_t n, const uint32_t* u
             const uint64_t a = cur + (uint64_t)o[1] * 4;
             note(o[2], a, o[3]);
             const uint32_t* q = lire(a, o[3] * 4);
-            if (q) memcpy(plat + o[2], q, o[3] * 4);
+            if (q) for (uint32_t i = 0; i < o[3]; i++) plat[o[2] + i] = q[i]; // le plus souvent 4 ou 8 mots : l'appel à memcpy coûtait plus que la copie
             else for (uint32_t i = 0; i < o[3]; i++) plat[o[2] + i] = mot(a + 4 * i);
             pc += 4;
             break;

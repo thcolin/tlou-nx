@@ -16,7 +16,7 @@
 #include "prive.h"
 
 struct Reglage { const char* nom; int valeur; };
-enum { R_ECHELLE, R_TISSU, R_OMBRES, R_AO, R_EFFETS, R_LISSER, R_AGRANDIR, R_COMPRESSION, R_TEXTURES_MIO, R_CACHE_CPU, R_BARRIERES, R_DIRECTS, R_EGALITE, R_ZCULL, R_POSTES, R_NOMBRE };
+enum { R_ECHELLE, R_TISSU, R_OMBRES, R_AO, R_EFFETS, R_LISSER, R_AGRANDIR, R_COMPRESSION, R_TEXTURES_MIO, R_CACHE_CPU, R_BARRIERES, R_DIRECTS, R_EGALITE, R_ZCULL, R_POSTES, R_TISSU_PAS, R_NOMBRE };
 extern Reglage reglages[R_NOMBRE];
 extern RenduConfig cfg;
 extern RenduMesures mes;
@@ -54,9 +54,22 @@ u32 EcritPar(u64 a, u64 n);                      // plus récente écriture du G
 void Propre(u64 a, u64 n);                       // le GPU va lire : les écritures du processeur sortent de son cache
 // Pour les shaders qui suivent eux-mêmes un pointeur du jeu : une table donne, par page de 256 Kio, sa place dans une vue de 4 Gio au
 // plus où les blocs placés se suivent. Le format est celui de gcn-recompiler-maxwell.patch.
-struct VueJeu { DkGpuAddr table, vue; u32 taille; };
+struct VueJeu { DkGpuAddr table, vue; u32 taille, figee; };
 const VueJeu& VueDuJeu();
+// Le jeu en zones de 64 Kio : époque du dernier changement (écriture du GPU, sommets remis, placement), et zones où des sommets attendent
+constexpr u32 NZONES = (u32)(JEU_TAILLE >> 16);
+extern u32 zones[NZONES];
+extern u8 zones_remises[NZONES];
+void Toucher(u64 a, u64 n);
+inline u32 DerniereTouche(u64 a, u64 n) {
+    const u64 d = ((a & 0xFFFFFFFFFFull) - JEU) >> 16, f = ((a & 0xFFFFFFFFFFull) - JEU + n - 1) >> 16;
+    if (!n || f >= NZONES || d > f) return ~0u;
+    u32 m = zones[d];
+    for (u64 z = d + 1; z <= f; z++) m = std::max(m, zones[z]);
+    return m;
+}
 extern u32 epoque;                                // change dès que l'origine d'une page peut avoir changé
+extern u32 tout_propre;                           // envoi du jeu pour lequel le noyau a tout vidé d'un coup
 extern u32 vidage;                                // numéro de l'envoi du jeu : une page se vide une fois par envoi
 extern u32 seq_ecriture, seq_fini;               // numéros d'écriture : le dernier donné, le dernier que le GPU a terminé
 
@@ -80,7 +93,8 @@ void Soumettre();
 void AttendreFin();                              // envoie, et attend tout ce qui est parti
 struct TravailVu { bool calcul; u32 numero, a, b; };
 extern u32 dernier_lot, numero_envoi;
-extern TravailVu travail_vu;                     // pour nommer une panne
+extern TravailVu travail_vu;                     // le dernier travail lancé
+void NoterTravail(bool calcul, u32 numero, u32 a, u32 b); // juste avant de le lancer, pour nommer une panne
 void Barriere(bool pleine = false);
 extern u32 seq_barriere;                         // écritures couvertes par la dernière barrière
 // Un trou est un emplacement laissé plus tôt dans l'envoi : on y met après coup les sommets et les copies dont un dessin a besoin
@@ -133,6 +147,7 @@ struct Compile {
 };
 enum { ROLE_AUCUN, ROLE_TISSU, ROLE_AO, ROLE_AO_FLOU, ROLE_CAPSULES, ROLE_CAPSULES_DESSIN, ROLE_CAPSULES_FLOU, ROLE_PREPARE, ROLE_VITESSE, ROLE_BLOOM, ROLE_TON, ROLE_FLOU, ROLE_MOUVEMENT, ROLE_COMPOSITION, ROLE_ECRAN, ROLE_COPIE };
 bool OuvrirPack(const char* chemin);
+bool TablesDe(const Compile& e, const u32* ud, bool (*lire)(void*, u64, void*, u64), u32* plat); // lecture des tables par gcn-recompiler, toutes opérations comprises
 Compile* EtagePour(const u32* regs, int stade);  // nul : pas encore prêt
 bool ChargerCode(DkShader* s, const void* dksh, u32 n, bool tot);
 const u32* Aplatir(const Compile& e, const u32* ud, int stade); // tables du jeu mises à plat ; garde le dernier résultat de chaque stade

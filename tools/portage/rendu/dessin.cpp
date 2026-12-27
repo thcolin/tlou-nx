@@ -23,9 +23,14 @@ static u8* cpu_gds;
 // ---------------------------------------------------------------- sommets remis à plus tard
 struct Travail_ { Compile* e; u32 t[96]; u64 gpu[12], lu[12]; u64 os_a[2]; u32 os_n[2]; u8 os_de[2], nos; u32 envoi; u64 sortie; u32 octets, elements, image; bool lance; };
 static std::map<u64, std::unique_ptr<Travail_>> remis;            // par adresse de sortie ; les plages ne se recouvrent pas
+static struct { u64 sortie; Travail_* t; } remis_proches[4096];   // raccourci vers la table, par adresse de sortie
+static auto& Proche(u64 sortie) { return remis_proches[(sortie >> 4 ^ sortie >> 16) & 4095]; }
 static void Exiger(u64 a, u64 n) {
     a &= 0xFFFFFFFFFFull;
     if (remis.empty() || !n) return;
+    bool ici = false;
+    for (u64 z = (a - JEU) >> 16, f = std::min<u64>((a - JEU + n - 1) >> 16, NZONES - 1); z <= f && !ici; z++) ici = zones_remises[z];
+    if (!ici) return;
     auto it = remis.upper_bound(a + n - 1);
     while (it != remis.begin()) {
         --it;
@@ -41,20 +46,22 @@ static void Exiger(u64 a, u64 n) {
     }
 }
 void ImageDeDessinsSuivante() {
+    if (mes.images & 3) return;
     const u32 image = (u32)mes.images;
     for (auto& [a, t] : remis) if (t->image != ~0u && image - t->image > 4) t->image = ~0u;
 }
 
 // D'où vient une page de 4 Kio du jeu. Les tables relisent toujours les mêmes : la réponse sert tant que rien n'a bougé.
-struct PageVue { u64 page; const u8* cpu; u32 seq, epoque; bool remise; };
+struct PageVue { u64 page; const u8* cpu; u32 seq, epoque; bool remise, vieille; }; // vieille : le GPU n'avait pas fini de l'écrire
 static PageVue& Page(u64 a) {
-    static PageVue vues[512];
-    const u64 p = a >> 12;
-    PageVue& v = vues[p & 511];
-    if (v.page == p && v.epoque == epoque) return v;
-    v = {p, Cpu(p << 12), EcritPar(p << 12, 4096), epoque, false};
-    if (v.cpu && v.seq && v.seq <= seq_fini) armDCacheFlush((void*)v.cpu, 4096); // écrite par le GPU : la copie du processeur est vieille
-    if (!remis.empty()) { auto it = remis.upper_bound((p << 12) + 4095); if (it != remis.begin()) { --it; v.remise = it->second->sortie + it->second->octets > p << 12; } }
+    static PageVue vues[1024];
+    const u64 p = a >> 12, z = (a - JEU) >> 16;
+    PageVue& v = vues[p & 1023];
+    if (v.page == p && z < NZONES && zones[z] <= v.epoque && (!v.vieille || v.seq > seq_fini)) return v;
+    v = {p, Cpu(p << 12), EcritPar(p << 12, 4096), epoque, false, false};
+    v.vieille = v.seq > seq_fini;
+    if (v.cpu && v.seq && !v.vieille) armDCacheFlush((void*)v.cpu, 4096); // écrite par le GPU : la copie du processeur est vieille
+    if (z < NZONES && zones_remises[z]) { auto it = remis.upper_bound((p << 12) + 4095); if (it != remis.begin()) { --it; v.remise = it->second->sortie + it->second->octets > p << 12; } }
     return v;
 }
 static const u32* Lire(u64 a, u32 n) {
@@ -78,6 +85,18 @@ static void Noter(u32 mot, u64 a, u32 n) {
     }
     if (s > seq_fini) ap->r.push_back({a, mot, n, s});
 }
+static bool LireFini(void*, u64 a, void* d, u64 n) { // attend le GPU s'il doit encore écrire ce qui est lu
+    a &= 0xFFFFFFFFFFull;
+    for (u64 p = a & ~4095ull; p < a + n; p += 4096) {
+        if (Page(p).remise) Exiger(a, n);
+        if (Page(p).seq > seq_fini) AttendreFin();
+        const u8* c = Page(p).cpu;
+        if (!c) return false;
+        const u64 de = std::max(a, p), fin = std::min(a + n, p + 4096);
+        memcpy((u8*)d + (de - a), c + (de - p), fin - de);
+    }
+    return true;
+}
 const u32* Aplatir(const Compile& e, const u32* ud, int stade) {
     ap = &aplats[stade];
     if (ap->tables == e.tables && ap->epoque == epoque && !memcmp(ap->ud, ud, 64)) { ap->r.resize(ap->base); mes.tables_evitees++; return ap->p; }
@@ -87,7 +106,11 @@ const u32* Aplatir(const Compile& e, const u32* ud, int stade) {
         ap->r.clear();
         memcpy(ap->p, ud, 64);
         if (e.r.i.plat > 16) memset(ap->p + 16, 0, (e.r.i.plat - 16) * 4);
-        if (e.r.i.nprog && !srt_executer(e.prog, e.r.i.nprog, ud, ap->p, Lire, Noter)) NonGere("opération de table inconnue, shader %08x", e.r.i.hash);
+        if (e.r.i.nprog && !srt_executer(e.prog, e.r.i.nprog, ud, ap->p, Lire, Noter)) { // une opération que la version réduite ne connaît pas
+            NonGere("tables lues par gcn-recompiler, shader %08x", e.r.i.hash);
+            ap->r.clear();
+            if (!TablesDe(e, ud, LireFini, ap->p)) NonGere("tables illisibles, shader %08x", e.r.i.hash);
+        }
         ap->tables = e.tables, ap->epoque = epoque, ap->base = ap->r.size();
         memcpy(ap->ud, ud, 64);
         if (ap->r.empty() || essai) return ap->p;
@@ -140,12 +163,22 @@ static std::vector<Surface*> images_ecrites;
 static void LuParGpu(u64 a, u32 n) { // trois passes relisent les mêmes tampons
     static struct { u64 a; u32 n, epoque, vidage, seq; } memo[2048];
     auto& m = memo[(a >> 4 ^ a >> 15 ^ n >> 2) & 2047];
-    if (m.a != a || m.n != n || m.epoque != epoque || m.vidage != vidage) {
+    if (m.a != a || m.n != n || m.vidage != vidage || DerniereTouche(a, n) > m.epoque) {
         Exiger(a, n);
         Propre(a, n);
         m = {a, n, epoque, vidage, EcritPar(a, n)};
     }
     if (m.seq > seq_barriere) attendre = true;
+}
+// Le jeu fait un pas de tissu par 11 ms écoulées, 9 au plus, et chacun coûte 5 ms de GPU. Paramètres du shader, en mots :
+// 64 à 67, durée de l'image ; 68 à 75, durée d'un pas ; 160, nombre de pas.
+static void BornerPas(u32* m) {
+    const u32 n = std::min(m[160], (u32)reglages[R_TISSU_PAS].valeur);
+    if (!n || n == m[160] || m[160] > 64) return;
+    const float duree = std::min(F(m[64]), 1 / 30.f);
+    for (u32 k = 64; k < 68; k++) m[k] = U(duree);
+    for (u32 k = 68; k < 76; k++) m[k] = U(duree / n);
+    m[160] = n;
 }
 static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkStage st) {
     Poste poste(P_LIAISONS);
@@ -169,7 +202,11 @@ static bool Lier(const Compile& e, const u32* regs, const u32* ud, u64 code, DkS
         if (q.type) continue;
         Adresse& a = ad[i] = Adresser(q, code);
         const u8 sorte = e.places[i].sorte;
-        if (sorte == PLACE_PLAT) { Constantes(e.places[i], a); continue; }
+        if (sorte == PLACE_PLAT) {
+            Constantes(e.places[i], a);
+            if (e.role == ROLE_TISSU && a.n == 688 && e.places[i].mots >= 161) BornerPas(ap->p + e.places[i].debut), mes.tissus++;
+            continue;
+        }
         if (!a.n) { Trace("VIDE tampon %u sorte %u unite %u de %08x", i, sorte, q.unite, ei.hash); continue; }
         if (!(ga[i] = Gpu(a.a, a.n, q.ecrit))) { NonGere("tampon hors de la mémoire du jeu, vers 0x%lx", a.a & ~0x1FFFFFull); a.n = 0; continue; }
         if (q.ecrit) { Exiger(a.a, a.n); ecrits.push_back({a.a, a.n}); if (EcritPar(a.a, a.n) > seq_barriere) attendre = true; Propre(a.a, a.n); }
@@ -550,7 +587,6 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
     Trace("dessin %u vs %08x ps %08x", mes.dessins, vs ? vs->r.i.hash : 0, ps ? ps->r.i.hash : 0);
     if (!vs) return;
     if (Fautif(false, vs->r.i.hash, ps ? ps->r.i.hash : 0)) return;
-    travail_vu = {false, mes.dessins, vs->r.i.hash, ps ? ps->r.i.hash : 0};
     etat_lie.clear();
     bool peut_tot;
     if (!Etat(R, ps, cbd, dbd, &peut_tot)) return;
@@ -584,7 +620,7 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
     if (compter) dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, gpu_compte + mes.dessins * 32);
 #endif
     const DkPrimitive p = prim == 19 ? DkPrimitive_Quads : prim == 6 ? DkPrimitive_TriangleStrip : DkPrimitive_Triangles;
-    if (op == 0x2D) { if (attendre) Barriere(); if (!Muet(8, mes.dessins)) dkCmdBufDraw(cmd, p, w[0], instances, 0, 0); }
+    if (op == 0x2D) { if (attendre) Barriere(); if (!Muet(8, mes.dessins)) NoterTravail(false, mes.dessins, vs->r.i.hash, ps ? ps->r.i.hash : 0), dkCmdBufDraw(cmd, p, w[0], instances, 0, 0); }
     else {
         const u32 t = type_index & 1 ? 4 : 2, n = op == 0x35 ? w[2] : w[3];
         const u64 a = base_index + (op == 0x35 ? (u64)w[1] * t : 0);
@@ -594,7 +630,7 @@ void Dessiner(const u32* R, u32 op, const u32* w, u64 base_index, u32 type_index
         Lie("indices : 0x%lx, %u de %u octets, base %d, %u instances", a, n, t, (int)R[0xA102], instances);
         if (attendre) Barriere();
         dkCmdBufBindIdxBuffer(cmd, t == 4 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16, g);
-        if (!Muet(8, mes.dessins)) dkCmdBufDrawIndexed(cmd, p, n, instances, 0, R[0xA102], 0);
+        if (!Muet(8, mes.dessins)) NoterTravail(false, mes.dessins, vs->r.i.hash, ps ? ps->r.i.hash : 0), dkCmdBufDrawIndexed(cmd, p, n, instances, 0, R[0xA102], 0);
     }
 #ifdef TRACE
     if (compter) {
@@ -644,10 +680,15 @@ static bool Remettre(const Compile& c, const u32* sh, u64 code, u32 x) {
     memcpy(t->t + 24, ap->p, e.r.s.plat_mots * 4);
     mes.sommets_remis++;
     // ce que ce calcul recouvre n'a plus à être fait ; d'une image à l'autre il revient souvent à la même place
-    if (auto it = remis.find(t->sortie); it != remis.end() && (!it->second->lance || it->second->envoi != numero_envoi) && it->second->octets == t->octets) { *it->second = *t; return true; }
-    for (auto it = remis.upper_bound(t->sortie + t->octets - 1); it != remis.begin();) { --it; if (it->second->sortie + it->second->octets <= t->sortie) break; if (it->second->lance) Differer([p = std::shared_ptr<Travail_>(std::move(it->second))] {}); it = remis.erase(it); }
-    remis[t->sortie] = std::make_unique<Travail_>(*t);
-    epoque++;
+    auto& pr = Proche(t->sortie);
+    if (pr.sortie != t->sortie) { auto it = remis.find(t->sortie); pr = {t->sortie, it == remis.end() ? nullptr : it->second.get()}; }
+    if (Travail_* v = pr.t; v && (!v->lance || v->envoi != numero_envoi) && v->octets == t->octets) { *v = *t; return true; }
+    for (auto it = remis.upper_bound(t->sortie + t->octets - 1); it != remis.begin();) { --it; if (it->second->sortie + it->second->octets <= t->sortie) break; if (it->second->lance) Differer([p = std::shared_ptr<Travail_>(std::move(it->second))] {}); if (auto& p = Proche(it->first); p.sortie == it->first) p = {}; it = remis.erase(it); }
+    auto& place = remis[t->sortie];
+    place = std::make_unique<Travail_>(*t);
+    pr = {t->sortie, place.get()};
+    Toucher(t->sortie, t->octets);
+    for (u64 z = (t->sortie - JEU) >> 16; z <= (t->sortie - JEU + t->octets - 1) >> 16; z++) zones_remises[z] = 1;
     return true;
 }
 void ExecuterLot(const std::vector<Travail_*>& l) {
@@ -686,7 +727,7 @@ void ExecuterLot(const std::vector<Travail_*>& l) {
             const DkBufExtents ub[3] = {{o.gpu, 256}, {o.gpu, nt}, {o.gpu + nt, ng}}, sb[2] = {{gpu_anneau, taille_anneau}, {base, (u32)std::min<u64>((haut - base + 15) & ~15ull, 0xFFFFFFF0u)}};
             dkCmdBufBindUniformBuffers(cmd, DkStage_Compute, 0, ub, 3);
             dkCmdBufBindStorageBuffers(cmd, DkStage_Compute, 14, sb, 2);
-            if (!Muet(4, mes.lots)) dkCmdBufDispatchCompute(cmd, groupes, 1, 1);
+            if (!Muet(4, mes.lots)) NoterTravail(true, mes.lots, e.r.i.hash, 1), dkCmdBufDispatchCompute(cmd, groupes, 1, 1);
             mes.lots++;
         }
         i = f;
@@ -698,7 +739,6 @@ void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
     Trace("calcul %u cs %08x", mes.calculs, e ? e->r.i.hash : 0);
     if (!e) return;
     if (Fautif(true, e->r.i.hash, 0)) return;
-    travail_vu = {true, mes.calculs, e->r.i.hash, 0};
     etat_lie.clear();
     const u64 code = ((u64)sh[0x0C] | (u64)(sh[0x0D] & 0xFF) << 32) << 8;
     const auto image = [&](int k, bool ecrite) -> Surface* { // surface d'une image du shader, sans rien lier
@@ -751,7 +791,7 @@ void Calculer(const u32* R, const u32* sh, u32 x, u32 y, u32 z) {
     if (attendre) Barriere();
     const DkShader* s = &e->shader;
     dkCmdBufBindShaders(cmd, DkStageFlag_Compute, &s, 1);
-    if (!Muet(2, mes.calculs)) dkCmdBufDispatchCompute(cmd, x, y, z);
+    if (!Muet(2, mes.calculs)) NoterTravail(true, mes.calculs, e->r.i.hash, 0), dkCmdBufDispatchCompute(cmd, x, y, z);
     calculs_envoi++;
     Trace("lance %u : %ux%ux%u", mes.calculs, x, y, z);
     ++seq_ecriture;

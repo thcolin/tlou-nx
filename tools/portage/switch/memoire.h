@@ -8,9 +8,10 @@
 #define PORTAGE_ESPACE 0x1240000000ull
 extern volatile uint8_t portage_blocs[PORTAGE_ESPACE / PORTAGE_BLOC];
 #ifndef PORTAGE_TAS_HOTE
-#define PORTAGE_TAS_HOTE (400ull << 20) // malloc : piles, fibres, tampons du moteur
+#define PORTAGE_TAS_HOTE (1300ull << 20) // malloc : 400 Mio pour le moteur, 768 réservés par le rendu, et une marge
 #endif
-uint8_t *portage_espace(void); // la base, ou NULL
+uint8_t *portage_espace(void); // la base, ou NULL, expliqué dans portage_refus ; les appels suivants rendent la même
+extern const char *portage_refus;
 bool portage_placer(uint64_t adresse, uint64_t taille);
 void portage_retirer(uint64_t adresse, uint64_t taille); // la plage se relit comme des zéros
 void portage_toucher(const void *p, size_t n);   // avant un appel du noyau : place la plage si elle est au jeu

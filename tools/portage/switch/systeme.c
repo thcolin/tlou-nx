@@ -5,12 +5,20 @@
 #undef write
 #undef fread
 #undef pthread_create
+#undef pthread_cond_timedwait
 #include "portage_compat.h"
 #include "memoire.h"
 #include "paquet.h"
 #include <fcntl.h>
 #include <stdarg.h>
 #undef open
+#undef close
+#undef stat
+#undef rename
+#undef access
+#undef ftruncate
+#undef fopen
+#undef fclose
 #include "rendu.h"
 #include <switch.h>
 #include <dirent.h>
@@ -60,8 +68,23 @@ int portage_fil(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void 
     }
     const int r = pthread_create(t, a, partir, d);
     if (r) { printf("[système] création de fil refusée : %d\n", r); free(d); }
-    return r;
+    return portage_erreur(r);
 }
+int portage_erreur(int e) {
+    switch (e) {
+#define X(newlib, bsd) case newlib: return bsd;
+    PORTAGE_ERREURS(X)
+#undef X
+    default: return e;
+    }
+}
+int *portage_errno(void) {
+    static _Thread_local int e;
+    int *n = __errno();
+    if (*n) { e = portage_erreur(*n); *n = 0; }
+    return &e;
+}
+int portage_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *t) { return portage_erreur(pthread_cond_timedwait(c, m, t)); }
 int portage_priorite(int p) { return R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)p)) ? 0 : -1; }
 int portage_nommer(const char *n) { snprintf(nom_du_fil, sizeof nom_du_fil, "%s", n); return 0; }
 int portage_nom(char *n, size_t t) { snprintf(n, t, "%s", nom_du_fil); return 0; }
@@ -72,7 +95,7 @@ int pthread_cond_timedwait_relative_np(pthread_cond_t *c, pthread_mutex_t *m, co
     clock_gettime(CLOCK_REALTIME, &t);
     t.tv_sec += d->tv_sec + (t.tv_nsec + d->tv_nsec) / 1000000000;
     t.tv_nsec = (t.tv_nsec + d->tv_nsec) % 1000000000;
-    return pthread_cond_timedwait(c, m, &t);
+    return portage_cond_timedwait(c, m, &t);
 }
 int pthread_kill(pthread_t t, int s) { (void)t; (void)s; return 0; }
 int pthread_sigmask(int h, const sigset_t *s, sigset_t *o) { (void)h; (void)s; if (o) sigemptyset(o); return 0; }
@@ -89,15 +112,106 @@ static void ecrit(const void *p, size_t n) {
     if (n && portage_base && a < PORTAGE_ESPACE) rendu_memoire_ecrite(a, n);
 }
 ssize_t portage_read(int fd, void *p, size_t n) { portage_toucher(p, n); const ssize_t r = read(fd, p, n); if (r > 0) ecrit(p, (size_t)r); return r; }
+// Les fichiers ouverts en écriture. Horizon refuse d'ouvrir un fichier déjà ouvert ainsi, et le stat de libnx l'ouvre : il se lit alors
+// par le descripteur. Une sauvegarde remplacée s'écrit à côté, et ne prend la place de l'ancienne qu'une fois entière.
+typedef struct { char *chemin; bool a_cote, erreur; } Sortie;
+static Sortie sorties[1024];
+static pthread_mutex_t v_sorties = PTHREAD_MUTEX_INITIALIZER;
+static void refuse(const char *quoi, const char *c) { const int e = errno; printf("[fichier] %s refusé : %s, erreur %d, système 0x%x\n", quoi, c, e, fsdevGetLastResult()); errno = e; }
+static bool existe(const char *c) { struct stat s; return !stat(c, &s); }
+int portage_rename(const char *a, const char *b) {   // sous Horizon, renommer n'écrase pas
+    char vieux[1200];
+    if (!existe(a) || !existe(b) || !strcmp(a, b)) return rename(a, b);
+    snprintf(vieux, sizeof vieux, "%s.ancien", b);
+    unlink(vieux);
+    if (rename(b, vieux)) { refuse("renommage", b); return -1; }
+    if (rename(a, b)) { refuse("renommage", a); const int e = errno; rename(vieux, b); errno = e; return -1; }
+    unlink(vieux);
+    return 0;
+}
+static int reparer(const char *c, const struct stat *s, int t, struct FTW *w) { // après un arrêt au milieu d'un remplacement
+    (void)s; (void)w;
+    char b[1200];
+    const size_t n = strlen(c);
+    if (t != FTW_F) return 0;
+    if (n > 8 && !strcmp(c + n - 8, ".nouveau")) { printf("[sauvegarde] écriture inachevée écartée : %s\n", c); unlink(c); }
+    else if (n > 7 && !strcmp(c + n - 7, ".ancien")) {
+        snprintf(b, sizeof b, "%.*s", (int)(n - 7), c);
+        if (existe(b)) unlink(c);
+        else { printf("[sauvegarde] version d'avant rétablie : %s\n", b); rename(c, b); }
+    }
+    return 0;
+}
+void portage_reparer(const char *dossier) { nftw(dossier, reparer, 16, 0); }
+int portage_access(const char *c, int m) {           // le moteur demande d'abord si le fichier existe
+    if (!access(c, m)) return 0;
+    const size_t n = strlen(c);                      // certains -textures.psarc manquent aussi au jeu entier
+    if (n > 15 && !strcmp(c + n - 6, ".psarc") && strcmp(c + n - 15, "-textures.psarc")) portage_manque(strrchr(c, '/') + 1, true);
+    errno = ENOENT;
+    return -1;
+}
 int portage_open(const char *c, int o, ...) {
+    char nouveau[1200];
     va_list a;
     va_start(a, o);
-    const int fd = open(c, o, o & O_CREAT ? va_arg(a, int) : 0);
+    const int mode = o & O_CREAT ? va_arg(a, int) : 0;
     va_end(a);
+    const bool ecriture = (o & O_ACCMODE) != O_RDONLY, a_cote = ecriture && o & O_TRUNC && strstr(c, "/donnees/") && existe(c);
+    if (a_cote) { snprintf(nouveau, sizeof nouveau, "%s.nouveau", c); unlink(nouveau); }
+    const int fd = a_cote ? open(nouveau, o | O_CREAT, mode) : open(c, o, mode);
+    if (fd < 0 && errno != ENOENT) refuse("ouverture", c);
+    if (fd >= 0 && fd < 1024 && ecriture) {
+        pthread_mutex_lock(&v_sorties);
+        free(sorties[fd].chemin);
+        sorties[fd] = (Sortie){strdup(c), a_cote, false};
+        pthread_mutex_unlock(&v_sorties);
+    }
     paquet_ouvert(fd, c);
     return fd;
 }
-ssize_t portage_write(int fd, const void *p, size_t n) { portage_toucher(p, n); return write(fd, p, n); }
+static void manque(int fd, const char *quoi) {
+    pthread_mutex_lock(&v_sorties);
+    if (fd >= 0 && fd < 1024) sorties[fd].erreur = true;
+    refuse(quoi, fd >= 0 && fd < 1024 && sorties[fd].chemin ? sorties[fd].chemin : "?");
+    pthread_mutex_unlock(&v_sorties);
+}
+static int fermer(int fd, FILE *f) {
+    char nouveau[1200];
+    Sortie s = {0};
+    pthread_mutex_lock(&v_sorties);
+    if (fd >= 0 && fd < 1024) { s = sorties[fd]; sorties[fd] = (Sortie){0}; }
+    pthread_mutex_unlock(&v_sorties);
+    const bool faute = f && ferror(f);
+    int r = f ? fclose(f) : close(fd);
+    if (s.a_cote) {
+        struct stat e;
+        snprintf(nouveau, sizeof nouveau, "%s.nouveau", s.chemin);
+        if (r || faute || s.erreur || stat(nouveau, &e) || !e.st_size) { printf("[sauvegarde] écriture incomplète, l'ancienne est gardée : %s\n", s.chemin); unlink(nouveau); }
+        else r = portage_rename(nouveau, s.chemin);
+    }
+    free(s.chemin);
+    return r;
+}
+int portage_close(int fd) { return fermer(fd, NULL); }
+int portage_fclose(FILE *f) { return fermer(fileno(f), f); }
+FILE *portage_fopen(const char *c, const char *m) {
+    if (*m != 'w') return fopen(c, m);
+    const int fd = portage_open(c, (strchr(m, '+') ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC, 0666);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, m);
+    if (fd >= 0 && !f) portage_close(fd);
+    return f;
+}
+int portage_stat(const char *c, struct stat *s) {
+    int fd = -1;
+    pthread_mutex_lock(&v_sorties);
+    for (int i = 0; i < 1024 && fd < 0; i++) if (sorties[i].chemin && !strcmp(sorties[i].chemin, c)) fd = i;
+    const int r = fd < 0 ? stat(c, s) : fstat(fd, s);
+    pthread_mutex_unlock(&v_sorties);
+    if (r && errno != ENOENT) refuse("état", c);
+    return r;
+}
+int portage_ftruncate(int fd, off_t n) { const int r = ftruncate(fd, n); if (r) manque(fd, "taille"); return r; }
+ssize_t portage_write(int fd, const void *p, size_t n) { portage_toucher(p, n); const ssize_t r = write(fd, p, n); if (r != (ssize_t)n && fd > 2) manque(fd, "écriture"); return r; }
 size_t portage_fread(void *p, size_t t, size_t n, FILE *f) { portage_toucher(p, t * n); const size_t r = fread(p, t, n, f); ecrit(p, r * t); return r; }
 _Atomic uint64_t portage_lus, portage_lectures;
 ssize_t pread(int fd, void *p, size_t n, off_t o) {
@@ -124,6 +238,7 @@ ssize_t pwrite(int fd, const void *p, size_t n, off_t o) {
     pthread_mutex_lock(v);
     const off_t avant = lseek(fd, 0, SEEK_CUR);
     ssize_t r = avant >= 0 && lseek(fd, o, SEEK_SET) >= 0 ? write(fd, p, n) : -1;
+    if (r != (ssize_t)n) manque(fd, "écriture");
     lseek(fd, avant, SEEK_SET);
     pthread_mutex_unlock(v);
     return r;

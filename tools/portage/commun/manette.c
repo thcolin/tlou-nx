@@ -86,9 +86,8 @@ void shim_sceKernelGetOpenPsId(GuestContext *ctx) {
     REPONSE(0);
 }
 
-#ifndef __SWITCH__
 // PS4_PAD_CTL : « p <masque hexa> <ms> » appuie, « w <ms> » attend, ajoutés au fichier pendant la partie.
-void portage_manette(EtatManette *e) {
+void portage_manette_fichier(EtatManette *e) {
     static FILE *f;
     static uint64_t fin;
     static uint32_t masque;
@@ -109,4 +108,6 @@ void portage_manette(EtatManette *e) {
     }
     e->boutons |= masque;
 }
+#ifndef __SWITCH__
+void portage_manette(EtatManette *e) { portage_manette_fichier(e); }
 #endif

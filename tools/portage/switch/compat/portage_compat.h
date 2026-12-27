@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Inclus avant chaque source du moteur d'exécution compilée pour la Switch : ce que newlib n'a pas.
 #pragma once
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -74,8 +75,16 @@ ssize_t portage_read(int, void *, size_t);
 ssize_t portage_write(int, const void *, size_t);
 ssize_t pread(int, void *, size_t, off_t);
 ssize_t pwrite(int, const void *, size_t, off_t);
+int portage_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
 int portage_fil(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 size_t portage_fread(void *, size_t, size_t, FILE *);
+int portage_close(int);
+int portage_stat(const char *, struct stat *);
+int portage_rename(const char *, const char *);
+int portage_access(const char *, int);
+int portage_ftruncate(int, off_t);
+FILE *portage_fopen(const char *, const char *);
+int portage_fclose(FILE *);
 #ifdef __cplusplus
 }
 #endif
@@ -83,4 +92,12 @@ size_t portage_fread(void *, size_t, size_t, FILE *);
 #define read portage_read
 #define write portage_write
 #define pthread_create portage_fil
+#define pthread_cond_timedwait portage_cond_timedwait
 #define fread portage_fread
+#define close(f) portage_close(f)
+#define stat(p, s) portage_stat(p, s)
+#define rename(a, b) portage_rename(a, b)
+#define ftruncate(f, n) portage_ftruncate(f, n)
+#define fopen(p, m) portage_fopen(p, m)
+#define fclose(f) portage_fclose(f)
+#define access(p, m) portage_access(p, m)

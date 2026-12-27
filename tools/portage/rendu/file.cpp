@@ -430,7 +430,7 @@ static void Fin(void*) {                            // second fil
             if (muet & 64 && (pas_a_pas ? !e->vu.calcul && e->vu.a && mes.images == 10 && e->vu.numero == 610 : e->numero == 60)) { Panne(e); break; } // panne simulée
 #endif
             if (passe && !erreur) break;
-            if (erreur || essai >= (emulateur ? 1200u : 8u)) Panne(e);
+            if (erreur || essai >= (emulateur ? 90u : 8u)) Panne(e);
         }
         Trace("fini %u", e->numero);
         {

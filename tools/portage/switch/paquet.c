@@ -91,9 +91,9 @@ void paquet_ouvert(int fd, const char *chemin) {
     ouverts[fd] = t;
 }
 void paquet_controler(int fd, uint64_t a, size_t n) {
-    static _Atomic int dits;
     const Fichier *x = fd >= 0 && fd < 1024 ? ouverts[fd] : NULL;
     if (!x || !n) return;
     for (uint32_t k = 0; k < x->n; k++) if (a >= x->m[k][0] && a + n <= x->m[k][0] + x->m[k][1]) return;
-    if (dits++ < 40) printf("[paquet] lecture hors du paquet : %s, 0x%llx + 0x%zx\n", x->nom, (unsigned long long)a, n);
+    printf("[paquet] lecture hors du paquet : %s, 0x%llx + 0x%zx\n", x->nom, (unsigned long long)a, n);
+    portage_manque(x->nom, false);
 }

@@ -87,7 +87,12 @@ static void prendre_poignee(void) {
     threadClose(&t);
 }
 
+// 621 blocs touchés en 25 minutes au titre : moins que cela ne sert à rien d'essayer.
+#define BLOCS_UTILES 700
+#define LANCER "Lance un jeu en maintenant R, l'icône hbmenu ne convient pas."
+const char *portage_refus;
 uint8_t *portage_espace(void) {
+    if (portage_base) return portage_base;
     prendre_poignee();
     u64 r = 0, tr = 0, t = 0, tt = 0, al = 0, tal = 0, tot = 0, use = 0;
     svcGetInfo(&r, InfoType_AslrRegionAddress, CUR_PROCESS_HANDLE, 0);
@@ -99,7 +104,7 @@ uint8_t *portage_espace(void) {
     svcGetInfo(&tot, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&use, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     printf("[mémoire] adresses 0x%lx + 0x%lx, tas 0x%lx + 0x%lx, alias 0x%lx + 0x%lx, mémoire %lu Mio dont %lu prises\n", r, tr, t, tt, al, tal, tot >> 20, use >> 20);
-    if (moi == INVALID_HANDLE) { printf("[mémoire] pas de droit sur le processus\n"); return NULL; }
+    if (moi == INVALID_HANDLE) { printf("[mémoire] pas de droit sur le processus\n"); portage_refus = LANCER; return NULL; }
     // le moteur distingue une adresse de l'hôte d'une adresse du jeu par sa valeur : la base passe au-dessus
     uint64_t base = 0;
     uint64_t d = r > PORTAGE_ESPACE ? r : PORTAGE_ESPACE;
@@ -111,12 +116,16 @@ uint8_t *portage_espace(void) {
         }
         if (i == NPLAGES) base = d;
     }
-    if (!base) { printf("[mémoire] aucune place pour les adresses du jeu%s\n", tr < 0x4000000000ull ? " : espace de 64 Gio, lancer le menu homebrew par-dessus un autre jeu" : ", relancer le programme"); return NULL; }
+    if (!base) {
+        printf("[mémoire] aucune place pour les adresses du jeu, espace de %lu Gio\n", tr >> 30);
+        portage_refus = tr < 0x4000000000ull ? LANCER : "Les adresses du jeu sont prises : relance le programme.";
+        return NULL;
+    }
+    const uint32_t n = (uint32_t)(taille_reserve / PORTAGE_BLOC < 4095 ? taille_reserve / PORTAGE_BLOC : 4095);
+    if (n < BLOCS_UTILES) { printf("[mémoire] seulement %lu Mio pour le jeu, il en faut %u\n", taille_reserve >> 20, BLOCS_UTILES * 2); portage_refus = LANCER; return NULL; }
     virtmemLock();
     for (size_t i = 0; i < NPLAGES; i++) virtmemAddReservation((void *)(base + plages[i].debut), plages[i].taille);
     virtmemUnlock();
-    const uint32_t n = (uint32_t)(taille_reserve / PORTAGE_BLOC < 4095 ? taille_reserve / PORTAGE_BLOC : 4095);
-    if (n < 256) { printf("[mémoire] seulement %lu Mio : lancer le menu homebrew par-dessus un jeu, avec R\n", taille_reserve >> 20); return NULL; }
     for (uint32_t i = 0; i < n; i++) libres[i] = (uint16_t)i;
     portage_memoire.reserve = n;
     portage_base = (uint8_t *)base;

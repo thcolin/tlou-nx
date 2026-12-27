@@ -43,7 +43,7 @@ rule lier
 rule controle
   command = python3 {ici}/switch/controle.py {DK}/devkitA64/bin/aarch64-none-elf-objdump $in $out
 rule nro
-  command = {DK}/tools/bin/nacptool --create "TLOU essai 6" tlou-nx 6 tlou.nacp && {DK}/tools/bin/elf2nro $in $out --icon={DK}/libnx/default_icon.jpg --nacp=tlou.nacp
+  command = {DK}/tools/bin/nacptool --create "TLOU essai 9" tlou-nx 9 tlou.nacp && {DK}/tools/bin/elf2nro $in $out --icon={DK}/libnx/default_icon.jpg --nacp=tlou.nacp
 '''
 objets = []
 for regle, liste in (('moteur', moteur), ('jeu', jeu)):

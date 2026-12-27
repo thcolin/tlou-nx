@@ -9,14 +9,25 @@
 #include "memoire.h"
 #include "paquet.h"
 #undef open
+#undef close
+#undef stat
+#undef rename
+#undef access
+#undef ftruncate
+#undef fopen
+#undef fclose
 #include "rendu.h"
 #include <switch.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include <string.h>
 #include <sys/iosupport.h>
 #include "gow3_settings.h"
+#ifdef RENDU_DIRECT
+#include "rendu/prive.h"
+#endif
 #include "ps4_pad.h"
 
 #ifdef RENDU_DIRECT
@@ -26,6 +37,7 @@
 #endif
 #define DOSSIER "sdmc:/switch/tlou/"
 int portage_demarrer(int argc, char **argv);
+void portage_reparer(const char *dossier);
 extern const char *volatile portage_etape;
 extern _Atomic uint64_t portage_lus, portage_lectures;
 extern volatile uint64_t g_ps4_videoout_flip_count;
@@ -87,8 +99,8 @@ static void fil_journal(void *x) { (void)x; for (;;) { vider(); svcSleepThread(2
 
 // ---- fin : le fil fautif s'endort, le fil principal affiche pourquoi
 static const char *volatile fin;
-static char raison[256];
-static void terminer(const char *f, ...) {
+static char raison[512];
+__attribute__((noreturn)) static void terminer(const char *f, ...) {
     va_list a;
     if (!fin) {
         va_start(a, f);
@@ -98,6 +110,12 @@ static void terminer(const char *f, ...) {
         fin = raison;
     }
     for (;;) svcSleepThread(1000000000ll);
+}
+// Avant sa première image, le jeu cherche les archives de tous ses niveaux, et il lit d'avance des morceaux dont le titre se passe.
+// Ensuite, une archive absente est celle du niveau choisi : ne pas lui rendre du vide.
+void portage_manque(const char *fichier, bool absent) {
+    if (g_ps4_videoout_flip_count < (absent ? 1 : 600)) return;
+    terminer("la suite demande des données qui ne sont pas encore sur la carte (%s). Cette version s'arrête au menu, ce n'est pas une panne.", fichier);
 }
 void __wrap_abort(void) { terminer("le moteur s'est arrêté de lui-même (abort), étape « %s »", portage_etape); __builtin_unreachable(); }
 void __wrap__exit(int c) { terminer("le programme a demandé à finir, code %d", c); __builtin_unreachable(); }
@@ -174,6 +192,7 @@ typedef struct { uint32_t boutons; uint8_t lx, ly, rx, ry, l2, r2; } EtatManette
 static PadState pad;
 static Mutex verrou_pad;
 static uint8_t axe(int v) { v = 128 + v * 127 / 32767; return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+void portage_manette_fichier(EtatManette *e);
 void portage_manette(EtatManette *e) {
     static const struct { u64 nx; uint32_t ps; } t[] = {
         {HidNpadButton_B, ORBIS_PAD_BUTTON_CROSS}, {HidNpadButton_A, ORBIS_PAD_BUTTON_CIRCLE}, {HidNpadButton_Y, ORBIS_PAD_BUTTON_SQUARE},
@@ -186,7 +205,13 @@ void portage_manette(EtatManette *e) {
     const u64 b = padGetButtons(&pad);
     const HidAnalogStickState g = padGetStickPos(&pad, 0), d = padGetStickPos(&pad, 1);
     mutexUnlock(&verrou_pad);
-    if (b & HidNpadButton_Minus) { e->boutons |= ORBIS_PAD_BUTTON_TOUCH_PAD; return; } // MOINS + PLUS quitte : le jeu ne voit pas PLUS
+    // MOINS seul : le pavé tactile, au relâchement. MOINS avec une autre touche est pour le programme : le jeu ne voit ni l'une ni l'autre.
+    static bool tenu, compose;
+    static u64 jusque;
+    if (b & HidNpadButton_Minus) { tenu = true; compose |= (b & ~(u64)HidNpadButton_Minus & 0xFFFF) != 0; return; }
+    if (tenu) { if (!compose) jusque = armGetSystemTick() + armNsToTicks(100000000); tenu = compose = false; }
+    if (armGetSystemTick() < jusque) e->boutons |= ORBIS_PAD_BUTTON_TOUCH_PAD;
+    if (portage_emulateur) portage_manette_fichier(e);
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (b & t[i].nx) e->boutons |= t[i].ps;
     e->lx = axe(g.x); e->ly = axe(-g.y); e->rx = axe(d.x); e->ry = axe(-d.y);
 }
@@ -198,6 +223,25 @@ void gow3_log_flush(void) {}
 void nx_clock_tick(char *ligne, size_t taille);
 unsigned nx_clock_get_mhz(int m);
 
+// La police de la console de libnx suit la page de code 437 : un octet par lettre, sur place.
+static size_t en_437(char *l) {
+    static const struct { uint16_t u; uint8_t c; } t[] = {{0xE9, 0x82}, {0xE8, 0x8A}, {0xEA, 0x88}, {0xEB, 0x89}, {0xE0, 0x85}, {0xE2, 0x83}, {0xE7, 0x87}, {0xEE, 0x8C}, {0xEF, 0x8B},
+        {0xF4, 0x93}, {0xF9, 0x97}, {0xFB, 0x96}, {0xC9, 0x90}, {0xC0, 'A'}, {0xCA, 'E'}, {0xAB, 0xAE}, {0xBB, 0xAF}, {0xB0, 0xF8}, {0xA0, ' '}};
+    uint8_t *o = (uint8_t *)l;
+    for (const uint8_t *s = (const uint8_t *)l; *s; s++) {
+        uint8_t c = *s;
+        if (c >= 0xC0) {
+            const uint16_t u = (uint16_t)((c & 31) << 6 | (s[1] & 63));
+            const bool deux = c < 0xE0;
+            while ((s[1] & 0xC0) == 0x80) s++;
+            c = '?';
+            for (size_t i = 0; deux && i < sizeof t / sizeof *t; i++) if (t[i].u == u) c = t[i].c;
+        }
+        *o++ = c;
+    }
+    *o = 0;
+    return (size_t)(o - (uint8_t *)l);
+}
 static bool console = true; // avec le rendu en direct, l'écran est au jeu entre le lancement et la fin
 static void afficher(const char *f, ...) {
     char l[256];
@@ -206,15 +250,40 @@ static void afficher(const char *f, ...) {
     va_start(a, f);
     const int n = vsnprintf(l, sizeof l, f, a);
     va_end(a);
-    ecran->write_r(_REENT, NULL, l, n < (int)sizeof l ? (size_t)n : sizeof l - 1);
+    (void)n;
+    ecran->write_r(_REENT, NULL, l, en_437(l));
 }
 #ifdef RENDU_DIRECT
+extern bool emulateur; // de la bibliothèque de rendu
 static void ouvrir_console(void) {
     const devoptab_t *a = devoptab_list[STD_OUT], *b = devoptab_list[STD_ERR];
     consoleInit(NULL);
     ecran = devoptab_list[STD_OUT];
     devoptab_list[STD_OUT] = a; devoptab_list[STD_ERR] = b;
     console = true;
+}
+#endif
+#ifdef RENDU_DIRECT
+// L'état, sur une ligne en haut de l'image. Deux toiles : la bibliothèque lit celle qu'on lui a donnée.
+#define HAUT 20
+static bool etat_visible = true;
+static void bandeau(const char *texte, uint32_t couleur) {
+    static uint32_t toiles[2][1280 * HAUT];
+    static int k;
+    char l[256];
+    if (!texte) { rendu_test_bandeau(NULL, 0); return; }
+    snprintf(l, sizeof l, "%s", texte);
+    const size_t n = en_437(l);
+    const ConsoleFont *p = &consoleGetDefault()->font;
+    uint32_t *t = toiles[k ^= 1];
+    for (size_t i = 0; i < 1280 * HAUT; i++) t[i] = 0xFF000000;
+    for (size_t i = 0; i < n && i < 158; i++) {
+        const int c = (uint8_t)l[i] - p->asciiOffset;
+        if (c < 0 || c >= p->numChars) continue;
+        const uint16_t *d = (const uint16_t *)p->gfx + c * p->tileHeight;
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 8; x++) if (d[y] >> (p->tileWidth - 1 - x * 2) & 1) t[(y + 2) * 1280 + 8 + (int)i * 8 + x] = couleur;
+    }
+    rendu_test_bandeau(t, HAUT);
 }
 #endif
 static bool existe(const char *p) { struct stat s; return !stat(p, &s); }
@@ -226,8 +295,7 @@ static void conclure(double s, uint64_t images, uint64_t titre) {
     faite = true;
     if (!images) snprintf(conclusion, sizeof conclusion, "Conclusion : le moteur n'a présenté aucune image en %d min %02d s.", (int)s / 60, (int)s % 60);
     else if (!titre) snprintf(conclusion, sizeof conclusion, "Conclusion : le moteur a démarré, avec %lu images en %d min %02d s.", images, (int)s / 60, (int)s % 60);
-    else snprintf(conclusion, sizeof conclusion, "Conclusion : le moteur a tenu %d min %02d s après sa 1200e image, %lu images en tout. %s", (int)(s - (double)titre) / 60, (int)(s - (double)titre) % 60, images,
-                  s - (double)titre >= 1800 ? "But de 30 min atteint." : "But de 30 min pas encore atteint.");
+    else snprintf(conclusion, sizeof conclusion, "Conclusion : le moteur a tenu %d min %02d s après sa 1200e image, %lu images en tout.", (int)(s - (double)titre) / 60, (int)(s - (double)titre) % 60, images);
     if (fin) printf("[fin] raison : %s\n", raison);
     printf("[fin] %s Mémoire au plus : %u Mio.\n", conclusion, portage_memoire.maximum * 2);
 }
@@ -244,7 +312,7 @@ int main(int argc, char **argv) {
     appletSetAutoSleepDisabled(true);
     depart = armGetSystemTick();
     ecran = devoptab_list[STD_OUT];
-    afficher("TLOU essai 6 : démarrage du moteur " MODE "\n\n");
+    afficher("TLOU essai 9 : démarrage du moteur " MODE "\n\n");
     carte = fsdevGetDeviceFileSystem("sdmc");
     remove(DOSSIER "journal-precedent.txt");
     rename(DOSSIER "journal.txt", DOSSIER "journal-precedent.txt");
@@ -253,18 +321,23 @@ int main(int argc, char **argv) {
     if (R_SUCCEEDED(rc)) {
         devoptab_list[STD_OUT] = devoptab_list[STD_ERR] = &sortie_journal;
         if (R_SUCCEEDED(threadCreate(&t, fil_journal, NULL, NULL, 0x8000, 0x2b, -2))) threadStart(&t);
-        printf("[portage] TLOU essai 6 " MODE ", moteur construit le " __DATE__ " " __TIME__ "\n");
+        printf("[portage] TLOU essai 9 " MODE ", moteur construit le " __DATE__ " " __TIME__ "\n");
     }
+    chdir(DOSSIER);
+    portage_emulateur = existe(DOSSIER "emulateur.txt");
+    if (portage_emulateur) printf("[portage] émulateur : mémoire placée à l'allocation\n");
+    const bool memoire = portage_espace() != NULL; // avant de poser le paquet, qui prend des minutes
     s64 libre = 0;
     const Result rl = carte ? fsFsGetFreeSpace(carte, "/", &libre) : 1;
     printf("[carte] place libre : %ld Mio (0x%x)\n", libre >> 20, rl);
     // si le système ne sait pas le dire, l'écriture elle-même dira qu'il manque de la place
-    const int paquet = paquet_poser(DOSSIER, R_SUCCEEDED(rl) ? (uint64_t)libre : UINT64_MAX, montrer_pose, raison, sizeof raison);
+    const int paquet = !memoire ? 0 : paquet_poser(DOSSIER, R_SUCCEEDED(rl) ? (uint64_t)libre : UINT64_MAX, montrer_pose, raison, sizeof raison);
     const char *manque = NULL;
     static const char *const fichiers[] = {DOSSIER "guest_image.bin", DOSSIER "jeu/build/ps4/main/core.psarc", DOSSIER "jeu/build/ps4/main/common.psarc",
                                            DOSSIER "jeu/build/ps4/main/bin.psarc", DOSSIER "jeu/patch.psarc", DOSSIER "jeu/sce_sys/param.sfo"};
     for (size_t i = 0; i < sizeof fichiers / sizeof *fichiers && !manque; i++) if (!existe(fichiers[i])) manque = fichiers[i];
-    if (paquet < 0) fin = raison;
+    if (!memoire) { snprintf(raison, sizeof raison, "%s", portage_refus); fin = raison; }
+    else if (paquet < 0) fin = raison;
     else if (manque) { snprintf(raison, sizeof raison, "fichier absent : %s", manque); fin = raison; }
     else if (R_FAILED(rc)) { snprintf(raison, sizeof raison, "journal impossible à créer (0x%x)", rc); fin = raison; }
     else {
@@ -272,9 +345,6 @@ int main(int argc, char **argv) {
         printf("[paquet] %s\n", paquet ? "posé" : "absent, fichiers entiers");
         printf("[portage] processeur %u MHz, mémoire %u MHz, système %u.%u.%u\n", nx_clock_get_mhz(0), nx_clock_get_mhz(2),
                HOSVER_MAJOR(hosversionGet()), HOSVER_MINOR(hosversionGet()), HOSVER_MICRO(hosversionGet()));
-        chdir(DOSSIER);
-        portage_emulateur = existe(DOSSIER "emulateur.txt");
-        if (portage_emulateur) printf("[portage] émulateur : mémoire placée à l'allocation\n");
         setenv("PS4_APP_DIR", DOSSIER "jeu", 1);
         setenv("PS4RECOMP_DATA_DIR", DOSSIER "donnees", 1);
         setenv("PS4_LANG", "fr", 1);
@@ -284,12 +354,16 @@ int main(int argc, char **argv) {
         setenv("PS4_NEO_MODE", "0", 1);
         setenv("PS4_NO_PHYS_ALIAS", "1", 1);
 #ifdef RENDU_DIRECT
+        emulateur = portage_emulateur;
+        rendu_regler("tissu", 0); // son coût monte avec la durée de l'image
         printf("[portage] rendu en direct : l'écran passe au jeu\n");
         consoleUpdate(NULL);
         svcSleepThread(1500000000ll);
         consoleExit(NULL);
         console = false;
 #endif
+        portage_reparer(DOSSIER "donnees");
+        setenv("PS4_PAD_CTL", DOSSIER "manette.txt", 1);
         if (portage_demarrer(argc, argv)) { snprintf(raison, sizeof raison, "le fil du jeu n'a pas pu être créé"); fin = raison; }
     }
     uint64_t dernier_tick = 0, images_avant = 0, titre = 0;
@@ -298,6 +372,9 @@ int main(int argc, char **argv) {
     uint64_t progres_vu = 0;
     double t_vue = 0;
     bool fige = false;
+#ifdef RENDU_DIRECT
+    bool etait_fige = false;
+#endif
     int blocages = 0;
     while (appletMainLoop()) {
         mutexLock(&verrou_pad);
@@ -311,9 +388,33 @@ int main(int argc, char **argv) {
         if (armTicksToNs(armGetSystemTick() - dernier_tick) > 3000000000ull) { dernier_tick = armGetSystemTick(); nx_clock_tick(NULL, 0); }
         if (!fin && s - t_note >= 10) {
             t_note = s;
+            const struct mallinfo tas = mallinfo();
+            printf("[tas] %zu Mio pris, %zu Mio au plus, sur %llu\n", tas.uordblks >> 20, tas.arena >> 20, PORTAGE_TAS_HOTE >> 20);
             printf("[état] %.0f s, étape « %s », %lu images, %.1f par seconde, mémoire %u Mio (maximum %u) sur %u, %lu fautes, %lu Mio lus en %lu lectures, %lu octets de journal perdus\n",
                    s, portage_etape, images, fps, portage_memoire.places * 2, portage_memoire.maximum * 2, portage_memoire.reserve * 2, portage_memoire.fautes, portage_lus >> 20, (uint64_t)portage_lectures, perdus);
         }
+#ifdef RENDU_DIRECT
+        static RenduMesures m;
+        static double t_mesure;
+        static u64 avant;
+        if (!console && !fin) {
+            if (b & ~avant & HidNpadButton_Up && b & HidNpadButton_Minus) { etat_visible = !etat_visible; if (!etat_visible) bandeau(NULL, 0); t_mesure = 0; }
+            if (s - t_mesure >= 1) {
+                t_mesure = s;
+                rendu_mesures(&m);
+                char l[256];
+                if (fige) { snprintf(l, sizeof l, "Plus rien n'avance depuis %d s. Laisser jusqu'à 3 minutes, l'état s'écrit dans le journal.", (int)(s - t_vue)); bandeau(l, 0xFF6060FF); }
+                else if (etat_visible) {
+                    snprintf(l, sizeof l, "TLOU essai 9   %d min %02d s   %.1f images/s   GPU %.0f ms   rendu %.0f ms   %u Mio   MOINS+HAUT : masquer   MOINS+PLUS : quitter", (int)s / 60, (int)s % 60, fps, m.gpu_ms, m.cpu_ms, portage_memoire.places * 2);
+                    bandeau(l, 0xFFFFFFFF);
+                } else if (etait_fige) bandeau(NULL, 0);
+                etait_fige = fige;
+            }
+        }
+        avant = b;
+        if (t_note == s) printf("[rendu] GPU %.1f ms, processeur %.1f ms, %u dessins, %u shaders absents, %u pannes, Mio : anneau %u, textures %u, surfaces %u, code %u, divers %u, écran %u\n",
+                                m.gpu_ms, m.cpu_ms, m.dessins, m.shaders_absents, rendu_test_pannes(), m.mio[0], m.mio[1], m.mio[2], m.mio[3], m.mio[4], m.mio[5]);
+#endif
         // Le progrès : des images, ou, avant la première, des lectures de fichiers et des étapes.
         const uint64_t progres = images ? images | 1ull << 63 : (uint64_t)portage_lectures + (uint64_t)portage_etape;
         if (progres != progres_vu) {
@@ -327,8 +428,9 @@ int main(int argc, char **argv) {
             conclure(s, images, titre);
             vider();
             dit = true;
+            afficher("\x1b[2J");
 #ifdef RENDU_DIRECT
-            if (!console) { rendu_fin(); ouvrir_console(); }
+            if (!console) { bandeau(NULL, 0); rendu_fin(); ouvrir_console(); }
 #endif
         }
         afficher("\x1b[3;1H");
@@ -343,7 +445,7 @@ int main(int argc, char **argv) {
             afficher("\n\x1b[31mARRÊT\x1b[0m : %s\x1b[K\n\n%s\x1b[K\n\nLe journal est dans /switch/tlou/journal.txt.\nAppuyer sur PLUS pour quitter.\x1b[K\n", raison, conclusion);
         } else {
             if (fige) afficher("\n\x1b[31mPlus rien n'avance depuis %d s.\x1b[0m Laisser jusqu'à 3 minutes : l'état des fils s'écrit dans le journal.\x1b[K\n", (int)(s - t_vue));
-            else if (titre) afficher("\n\x1b[32mLe moteur affiche des images depuis %lu min.\x1b[0m Le but est 30 min sans arrêt.\x1b[K\n", ((uint64_t)s - titre) / 60);
+            else if (titre) afficher("\n\x1b[32mLe moteur affiche des images depuis %lu min.\x1b[0m\x1b[K\n", ((uint64_t)s - titre) / 60);
             afficher("\nMOINS et PLUS ensemble pour quitter.\x1b[K\n");
         }
         if (console) consoleUpdate(NULL);

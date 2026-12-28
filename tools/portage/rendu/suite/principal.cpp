@@ -250,6 +250,38 @@ static bool EtatInitial() { // registres, constantes et GDS de la capture, par u
     depart[0] = nd * 4, depart[1] = nc * 4;
     return true;
 }
+// Le jeu reprend une étiquette dès qu'il la voit écrite. Un envoi qui l'attend de nouveau ne doit pas croire l'ancienne valeur.
+// Rend le nombre de fois, sur vingt, où l'attente est passée trop tôt.
+static int EssaiEtiquettes() {
+    constexpr u64 A = 0x11EFE00000ull;                    // jamais employée par la suite
+    u8* m = rendu_test_reserver(2 << 20);
+    if (!m) return -1;
+    rendu_test_placer(A, 2 << 20, m);
+    u32 *c = (u32*)m, trop_tot = 0;
+    volatile u32 *prete = (volatile u32*)(m + 0x10000), *suite = (volatile u32*)(m + 0x10100);
+    const u64 a = A + 0x10000, b = A + 0x10100;
+    const auto poser = [](u32* p, u64 x) { const u32 v[6] = {0xC0000000 | 4 << 16 | 0x47 << 8, 0x504, (u32)x, (u32)(x >> 32) | 1u << 29, 1, 0}; memcpy(p, v, 24); return 6; };
+    const auto jusqu = [](volatile u32* p, u32 ms) { for (const u64 t = armGetSystemTick(); Ms(armGetSystemTick() - t) < ms && !__atomic_load_n(p, __ATOMIC_ACQUIRE);) svcSleepThread(1000000); return *p; };
+    const u32 attendre[7] = {0xC0000000 | 5 << 16 | 0x3C << 8, 0x13, (u32)a, (u32)(a >> 32), 1, ~0u, 10};
+    const u32 n1 = poser(c, a) * 4;
+    memcpy(c + 256, attendre, 28);
+    const u32 n2 = 28 + poser(c + 256 + 7, b) * 4;
+    const u64 d1 = A, d2 = A + 1024, rien = 0;
+    const u32 zero = 0;
+    armDCacheFlush(m, 0x11000);
+    for (int i = 0; i < 20; i++) {
+        *prete = 0, *suite = 0;
+        rendu_graphique(1, &d1, &n1, &rien, &zero);
+        if (!jusqu(prete, 2000)) return -2;
+        __atomic_store_n(prete, 0u, __ATOMIC_RELEASE);    // le jeu la reprend
+        rendu_graphique(1, &d2, &n2, &rien, &zero);
+        trop_tot += jusqu(suite, 100);
+        __atomic_store_n(prete, 1u, __ATOMIC_RELEASE);
+        rendu_etiquette_changee();
+        if (!jusqu(suite, 2000)) return -3;
+    }
+    return trop_tot;
+}
 static std::atomic<int> en_route;
 static u8* releve;
 static void Ecrire(const char* nom, const u8* d) {
@@ -395,6 +427,8 @@ int main(int, char**) {
         }
         LireEtiquettes(DOSSIER "etiquettes.bin");
         if (access(DOSSIER "tomber.txt", F_OK) == 0) diagAbortWithResult(MAKERESULT(359, 1)); // pour vérifier l'écran PLANTAGE
+        if (access(DOSSIER "etiquettes-seul", F_OK) == 0) { Dire("étiquettes seules : %d trop tôt sur 20", EssaiEtiquettes()); if (g_gow3_log_file) fclose(g_gow3_log_file), g_gow3_log_file = nullptr; svcExitProcess(); }
+        if (const int n = EssaiEtiquettes()) Dire("ÉTIQUETTES : l'attente est passée trop tôt %d fois sur 20", n); else Dire("étiquettes : aucune attente passée trop tôt, sur 20");
         ok = EtatInitial();
         const bool memoire = ok;
         std::vector<RenduMesures> d;

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -71,13 +72,15 @@ inline u32 DerniereTouche(u64 a, u64 n) {
 extern u32 epoque;                                // change dès que l'origine d'une page peut avoir changé
 extern u32 tout_propre;                           // envoi du jeu pour lequel le noyau a tout vidé d'un coup
 extern u32 vidage;                                // numéro de l'envoi du jeu : une page se vide une fois par envoi
+extern double attente_ms;
 extern u32 seq_ecriture, seq_fini;               // numéros d'écriture : le dernier donné, le dernier que le GPU a terminé
 
 // ---- commandes
 extern DkDevice dev;
 extern DkQueue file_gpu;
 extern DkCmdBuf cmd;                             // de l'envoi en cours
-extern bool file_perdue, pas_a_pas;
+extern bool pas_a_pas;
+extern std::atomic<bool> file_perdue;
 extern std::string etat_lie;                     // ce que le travail en cours lie, décrit en mode travail par travail
 void Decrire(const char* f, ...) __attribute__((format(printf, 1, 2)));
 #define Lie(...) do { if (pas_a_pas) Decrire(__VA_ARGS__); } while (0)

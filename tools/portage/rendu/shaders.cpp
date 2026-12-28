@@ -179,7 +179,7 @@ static void Garder(const Etage& e) {
 }
 struct Commande { u64 cle_prog, code; Etage* e; u64 memo; };
 static std::mutex m_repli;
-static std::condition_variable c_repli;
+static std::condition_variable c_repli, c_fait;
 static std::deque<Commande> a_faire;
 struct Rendu_ { Commande c; std::vector<u8> d; };
 static std::vector<Rendu_> faits;
@@ -199,20 +199,21 @@ static void Compiler(void*) {
         if (d.empty()) Dire("[rendu] shader %08lx refusé : %s %s", (unsigned long)c.e->info.pgm_hash, c.e->erreur.c_str(), m);
         std::lock_guard l(m_repli);
         faits.push_back({c, std::move(d)});
+        c_fait.notify_all();
     }
 }
-static void Demander(u64 cle, u64 memo, u64 code, int stade, const gcn_runtime_info& rt, const u32* ud) {
-    if (emulateur && RoleDe((u32)(cle >> 3)) == ROLE_TISSU) return; // Ryujinx ne sait pas l'exécuter
+static bool Demander(u64 cle, u64 memo, u64 code, int stade, const gcn_runtime_info& rt, const u32* ud) {
+    if (emulateur && RoleDe((u32)(cle >> 3)) == ROLE_TISSU) return false; // Ryujinx ne sait pas l'exécuter
     mes.shaders_absents++;
     NonGere("shader %08lx sans permutation compilée%s", (unsigned long)(cle >> 3), gow3_uam_compile ? ", compilé sur place" : "");
-    if (!gow3_uam_compile) return;
+    if (!gow3_uam_compile) return false;
     auto* e = new Etage;
     gcn_compile_desc d{};
     d.hw_stage = stade == 0 ? GCN_HW_VS : stade == 1 ? GCN_HW_PS : GCN_HW_CS, d.sw_stage = stade == 0 ? GCN_SW_VERTEX : stade == 1 ? GCN_SW_FRAGMENT : GCN_SW_COMPUTE;
     d.code_addr = code, d.runtime = &rt, d.profile = &profil, d.read_guest = LireJeu;
     memcpy(d.user_data, ud, 64);
     char m[300] = "";
-    if (gcn_compile(&d, &e->sh, m, sizeof m) != GCN_OK) { Dire("[rendu] shader %08lx non traduit : %s", (unsigned long)(cle >> 3), m); delete e; return; }
+    if (gcn_compile(&d, &e->sh, m, sizeof m) != GCN_OK) { Dire("[rendu] shader %08lx non traduit : %s", (unsigned long)(cle >> 3), m); delete e; return false; }
     Lister(*e);
     e->taille_max.resize(e->buf.size()), e->pas.resize(e->buf.size());
     std::vector<u32> plat(std::max(16u, e->info.flatbuf_size_dw));
@@ -228,6 +229,7 @@ static void Demander(u64 cle, u64 memo, u64 code, int stade, const gcn_runtime_i
     std::lock_guard l(m_repli);
     a_faire.push_back({cle, code, e, memo});
     c_repli.notify_one();
+    return fil_repli;
 }
 static void Recevoir() {
     if (!fil_repli) return;
@@ -315,8 +317,18 @@ Compile* EtagePour(const u32* regs, int stade) {
         for (auto& q : p.l) if (Lire(q, code) && q.c->objet && gcn_shader_is_compatible((gcn_shader*)q.c->objet, ud, &rt, LireJeu, nullptr)) return p.memo[cle] = q.c.get();
     } else if (auto m = p.memo.find(cle); m != p.memo.end()) return m->second;
     p.memo[cle] = nullptr;
-    Demander(a.hachage << 3 | stade, cle, code, stade, rt, ud);
-    return nullptr;
+    if (!Demander(a.hachage << 3 | stade, cle, code, stade, rt, ud)) return nullptr;
+    // Un dessin sauté une seule fois peut manquer pour toujours : une table ou une ombre que le jeu ne calcule qu'au chargement.
+    // On attend donc le shader, un temps borné.
+    {
+        std::unique_lock l(m_repli);
+        const u64 t0 = armGetSystemTick();
+        const bool la = c_fait.wait_for(l, std::chrono::seconds(emulateur ? 8 : 3), [&] { for (auto& f : faits) if (f.c.memo == cle && f.c.cle_prog == (a.hachage << 3 | stade)) return true; return false; });
+        attente_ms += Ms(armGetSystemTick() - t0);
+        if (!la) return nullptr;
+    }
+    Recevoir();
+    return p.memo[cle];
 }
 void FermerShaders() {
     if (fil_repli) { { std::lock_guard l(m_repli); arret_repli = true; } c_repli.notify_all(); threadWaitForExit(&fil_compile), threadClose(&fil_compile), fil_repli = false; }

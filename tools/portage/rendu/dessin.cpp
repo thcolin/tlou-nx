@@ -822,7 +822,8 @@ static u8* a_relever;
 static const u32* bandeau;
 static u32 haut_bandeau;
 void rendu_test_relever(u8* v) { a_relever = v; }
-void rendu_test_bandeau(const u32* p, u32 h) { bandeau = p, haut_bandeau = h; }
+static std::mutex m_bandeau;                                          // le moteur le change pendant que le rendu le copie
+void rendu_test_bandeau(const u32* p, u32 h) { std::lock_guard l(m_bandeau); bandeau = p, haut_bandeau = p ? h : 0; }
 static void DessinerPlein(const DkImageView& vers, u32 l, u32 h, Surface* s, const DkShader* ps, bool bgr) {
     const DkImageView* pv = &vers;
     dkCmdBufBindRenderTargets(cmd, &pv, 1, nullptr);
@@ -889,6 +890,7 @@ void Presenter(u64 adresse) {
         Oublier();
     }
     const auto poser = [&] {
+        std::lock_guard l(m_bandeau);
         if (!bandeau) return;
         const Tranche o = Prendre(1280 * haut_bandeau * 4, 512);
         memcpy(o.cpu, bandeau, 1280 * haut_bandeau * 4);

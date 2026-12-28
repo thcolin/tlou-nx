@@ -1,4 +1,5 @@
 // Files du jeu, paquets PM4, envois au GPU et leur fin. Un fil de rendu exécute tout ; un second attend le GPU et prévient le jeu.
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <malloc.h>
@@ -17,7 +18,8 @@ bool pas_a_pas;                                  // un envoi attendu par travail
 RenduConfig cfg;
 RenduMesures mes;
 static RenduMesures vues_mes;                    // copie rendue à rendu_mesures, une image finie
-bool emulateur, file_perdue;
+bool emulateur;
+std::atomic<bool> file_perdue;                      // posé par le fil de fin, levé par le fil de rendu
 void CausePanne(DkQueue q, char* o, size_t n);
 void Condamner(DkQueue q);
 extern "C" bool AttendreFence(DkFence* f, s32 us);
@@ -166,7 +168,9 @@ struct Trou { size_t place; u32 seq; std::vector<Travail_*> lots; std::vector<Co
 static std::vector<Trou> trous;
 static std::vector<DkCmdList> listes;
 struct Virtuelle { u64 a, valeur; u32 type, envoi; };
-static u32 envoi_fini;                             // les étiquettes d'un envoi fini sont en mémoire
+// Le jeu remet une étiquette à zéro dès qu'il la voit écrite. Le fil de fin avance donc ce numéro AVANT de les écrire : au pire une
+// attente lit l'ancienne valeur et se revérifie, jamais elle ne croit encore vraie une étiquette que le jeu a déjà reprise.
+static std::atomic<u32> envoi_fini;
 static struct Etiquettes_ {
     static constexpr u32 N = 16384;
     Virtuelle t[N];
@@ -233,7 +237,6 @@ static void Recolter(bool attendre) {               // m_fin libre
         seq_fini = e->seq, libre = e->anneau, epoque++;
         if (e->image) presents--;
         for (auto& f : e->differes) f();
-        envoi_fini = e->numero;
         for (DkCmdBuf c : {e->c, e->trous}) dkCmdBufClear(c), cmds_libres.push_back(c);
         l.lock();
     }
@@ -441,6 +444,7 @@ static void Fin(void*) {                            // second fil
             if (g.image != e->no_image) g = {e->no_image, 0};
             if (d >= 0 && d < 1e6) g.ms += d;      // rien d'écrit si l'envoi s'est perdu
         }
+        envoi_fini = e->numero;
         for (auto& t : e->etiquettes) Etiqueter(t);
         if (e->releve) e->releve();
         if (e->atteint) e->atteint(e->donnee);
@@ -465,6 +469,7 @@ static FileJeu files[NFILES];
 static std::mutex m_files;
 static std::condition_variable c_reveil, c_vide;
 static int attendu;                                // appels à rendu_attendre en cours
+static bool vide = true;                           // sous m_files : aucune tâche, et tout ce qu'elles ont écrit est parti au GPU. Sans tâche mais pas encore envoyé, la mémoire du jeu sert toujours
 static u32 en_cours;
 static u32 R[0x10000];
 static u8 constantes[0x10000];
@@ -616,7 +621,9 @@ static bool Avancer(FileJeu* q, Suite* f, bool graphique, bool ce, bool force) {
         default: break;
         }
         switch (op) {
-        case 0x3C: if (!ce && !Satisfait(p)) { if (!force) return false; { const u32* m = (const u32*)Cpu(A(p[1] & ~3u, p[2])); const Virtuelle* w = virtuelles.Trouver(A(p[1] & ~3u, p[2])); NonGere("attente abandonnée : adresse 0x%lx, voulu %u (condition %u), en mémoire %u%s", A(p[1], p[2]), p[3], p[0] & 7, m ? *m : 0, w ? ", étiquette en route" : ""); } force = false; } break;
+        case 0x3C: if (!ce && !Satisfait(p)) { if (!force) return false; { const u32* m = (const u32*)Cpu(A(p[1] & ~3u, p[2])); const Virtuelle* w = virtuelles.Trouver(A(p[1] & ~3u, p[2])); NonGere("attente abandonnée : adresse 0x%lx, voulu %u (condition %u), en mémoire %u%s", A(p[1], p[2]), p[3], p[0] & 7, m ? *m : 0, w ? ", étiquette en route" : ""); } force = false; }
+            if (!ce && q->attente) vidage++, epoque++; // l'envoi reprend : le jeu a pu écrire ses tables pendant l'attente
+            break;
         case 0x37: { const u32 v = p[0] >> 8 & 15; if ((v == 1 || v == 2 || v == 5) && n > 3 && !(p[0] >> 16 & 1)) EcrireMemoire(A(p[1] & ~3u, p[2]), p + 3, (n - 3) * 4); break; }
         case 0x33: case 0x3F: c->pc += 1 + n; if (op == 0x3F || ce) Entrer(f, p, !graphique); continue;
         case 0x22: if (const u32* m = (const u32*)Cpu(A(p[0] & ~3u, p[1])); m && !*m) saut = p[n - 1] & 0x3FFF; break;
@@ -724,11 +731,11 @@ static void Boucle(void*) {
         if (taches) Soumettre();                    // plus rien à lire : ce qui est prêt part, ses étiquettes avec
         Recolter(false);
         l.lock();
-        if (!en_cours && attendu) c_vide.notify_all();
+        if (!en_cours) { vide = true; if (attendu) c_vide.notify_all(); }
         if (reste) c_reveil.wait_for(l, std::chrono::microseconds(200)); else if (!en_cours && !arret) c_reveil.wait(l, [] { return en_cours || arret || attendu; });
     }
 }
-static void Ajouter(int f, Tache&& t, u32 irq) { std::lock_guard l(m_files); files[f].irq = irq; files[f].t.push_back(std::move(t)); en_cours++; c_reveil.notify_one(); }
+static void Ajouter(int f, Tache&& t, u32 irq) { std::lock_guard l(m_files); files[f].irq = irq; files[f].t.push_back(std::move(t)); en_cours++; vide = false; c_reveil.notify_one(); }
 static void Remplir(Suite* f, u64 a, u32 mots) { if (a && mots && Contigu(a, mots * 4)) f->p = 0, f->c[0] = {(const u32*)Cpu(a), mots, 0}; }
 
 // ---------------------------------------------------------------- interface
@@ -807,7 +814,7 @@ void rendu_ecrans(uint32_t, uint32_t, const RenduEcran*) {}
 void rendu_presenter(uint64_t a, void (*atteint)(void*), void (*affiche)(void*), void* d) { Tache t; t.presente = true, t.ecran = a, t.atteint = atteint, t.affiche = affiche, t.donnee = d; Ajouter(GRAPHIQUE, std::move(t), 0x40); }
 void rendu_etiquette_changee(void) { c_reveil.notify_one(); }
 void rendu_attendre(void) {
-    { std::unique_lock l(m_files); attendu++; c_reveil.notify_one(); c_vide.wait(l, [] { return !en_cours; }); attendu--; }
+    { std::unique_lock l(m_files); attendu++; c_reveil.notify_one(); c_vide.wait(l, [] { return vide; }); attendu--; }
     std::unique_lock l(m_fin);
     c_fin.wait(l, [] { for (auto& p : partis) if (!p->fini) return false; return true; });
 }

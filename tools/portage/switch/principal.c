@@ -99,7 +99,7 @@ static void fil_journal(void *x) { (void)x; for (;;) { vider(); svcSleepThread(2
 
 // ---- fin : le fil fautif s'endort, le fil principal affiche pourquoi
 static const char *volatile fin;
-static char raison[512];
+static char raison[512], conclusion[200];
 __attribute__((noreturn)) static void terminer(const char *f, ...) {
     va_list a;
     if (!fin) {
@@ -255,11 +255,14 @@ static void afficher(const char *f, ...) {
 }
 #ifdef RENDU_DIRECT
 extern bool emulateur; // de la bibliothèque de rendu
-static void ouvrir_console(void) {
-    const devoptab_t *a = devoptab_list[STD_OUT], *b = devoptab_list[STD_ERR];
-    consoleInit(NULL);
-    ecran = devoptab_list[STD_OUT];
-    devoptab_list[STD_OUT] = a; devoptab_list[STD_ERR] = b;
+static volatile bool rendu_ferme;
+static void fermer_rendu(void *x) { (void)x; rendu_fin(); rendu_ferme = true; }
+static void ouvrir_console(void) { // la fermeture peut attendre un GPU qui ne répond plus : le programme, lui, doit pouvoir se quitter
+    static Thread t;
+    if (R_FAILED(threadCreate(&t, fermer_rendu, NULL, NULL, 0x10000, 0x2c, -2)) || R_FAILED(threadStart(&t))) return;
+    for (int i = 0; i < 50 && !rendu_ferme; i++) svcSleepThread(100000000ll);
+    if (!rendu_ferme) { printf("[fin] le rendu ne se ferme pas : l'écran reste noir, PLUS quitte\n"); return; }
+    consoleInit(NULL); // l'appareil d'écriture reste celui du premier appel
     console = true;
 }
 #endif
@@ -267,6 +270,18 @@ static void ouvrir_console(void) {
 // L'état, sur une ligne en haut de l'image. Deux toiles : la bibliothèque lit celle qu'on lui a donnée.
 #define HAUT 20
 static bool etat_visible = true;
+static void ligne(uint32_t *t, int large, int haut, int x0, int y0, int demi, const char *l, size_t n, uint32_t couleur) { // demi 1 : 8 pixels de large, 2 : 16
+    const ConsoleFont *p = &consoleGetDefault()->font;
+    for (size_t i = 0; i < n; i++) {
+        const int c = (uint8_t)l[i] - p->asciiOffset;
+        if (c < 0 || c >= p->numChars) continue;
+        const uint16_t *d = (const uint16_t *)p->gfx + c * p->tileHeight;
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 8 * demi; x++) {
+            const int X = x0 + (int)i * 8 * demi + x, Y = y0 + y;
+            if (X < large && Y < haut && d[y] >> (p->tileWidth - 1 - x * 2 / demi) & 1) t[Y * large + X] = couleur;
+        }
+    }
+}
 static void bandeau(const char *texte, uint32_t couleur) {
     static uint32_t toiles[2][1280 * HAUT];
     static int k;
@@ -274,21 +289,39 @@ static void bandeau(const char *texte, uint32_t couleur) {
     if (!texte) { rendu_test_bandeau(NULL, 0); return; }
     snprintf(l, sizeof l, "%s", texte);
     const size_t n = en_437(l);
-    const ConsoleFont *p = &consoleGetDefault()->font;
     uint32_t *t = toiles[k ^= 1];
     for (size_t i = 0; i < 1280 * HAUT; i++) t[i] = 0xFF000000;
-    for (size_t i = 0; i < n && i < 158; i++) {
-        const int c = (uint8_t)l[i] - p->asciiOffset;
-        if (c < 0 || c >= p->numChars) continue;
-        const uint16_t *d = (const uint16_t *)p->gfx + c * p->tileHeight;
-        for (int y = 0; y < 16; y++) for (int x = 0; x < 8; x++) if (d[y] >> (p->tileWidth - 1 - x * 2) & 1) t[(y + 2) * 1280 + 8 + (int)i * 8 + x] = couleur;
-    }
+    ligne(t, 1280, HAUT, 8, 2, 1, l, n < 158 ? n : 158, couleur);
     rendu_test_bandeau(t, HAUT);
+}
+// L'écran de fin passe par le rendu, encore ouvert ; faux si l'image n'arrive pas en 5 s.
+static volatile bool fin_montree;
+static void rien(void *x) { (void)x; }
+static void montree(void *x) { (void)x; fin_montree = true; }
+static bool ecran_fin(void) {
+    static uint32_t toile[1280 * 720];
+    char texte[1024];
+    if (rendu_test_mort()) return false;
+    for (size_t i = 0; i < 1280 * 720; i++) toile[i] = 0xFF000000;
+    snprintf(texte, sizeof texte, "ARRÊT\n\n%s\n\n%s\n\nLe journal est dans /switch/tlou/journal.txt.\nAppuyer sur PLUS pour quitter.", raison, conclusion);
+    en_437(texte);
+    int y = 96;
+    for (const char *s = texte; *s; y += 28) {               // 72 lettres par ligne, coupées à un espace
+        size_t n = strcspn(s, "\n");
+        if (n > 72) { n = 72; while (n && s[n] != ' ') n--; if (!n) n = 72; }
+        ligne(toile, 1280, 720, 64, y, 2, s, n, y == 96 ? 0xFF6060FF : 0xFFFFFFFF);
+        s += n;
+        if (*s == ' ' || *s == '\n') s++;
+    }
+    rendu_test_bandeau(toile, 720);
+    rendu_presenter(0, rien, montree, NULL);
+    for (int i = 0; i < 50 && !fin_montree; i++) svcSleepThread(100000000ll);
+    printf("[fin] écran de fin %s\n", fin_montree ? "affiché" : "refusé par le rendu, passage à la console");
+    return fin_montree;
 }
 #endif
 static bool existe(const char *p) { struct stat s; return !stat(p, &s); }
 
-static char conclusion[200];
 static void conclure(double s, uint64_t images, uint64_t titre) {
     static bool faite;
     if (faite) return;
@@ -430,7 +463,7 @@ int main(int argc, char **argv) {
             dit = true;
             afficher("\x1b[2J");
 #ifdef RENDU_DIRECT
-            if (!console) { bandeau(NULL, 0); rendu_fin(); ouvrir_console(); }
+            if (!console && !ecran_fin()) ouvrir_console();
 #endif
         }
         afficher("\x1b[3;1H");

@@ -2,17 +2,22 @@
 
 # tlou-nx
 
-**The Last of Us Remastered (PS4, 2014) on the Nintendo Switch, by static recompilation: a port in progress.**
+**The Last of Us Remastered (PS4, 2014) on the Nintendo Switch, by static recompilation: a port that stopped halfway.**
 
 Nothing plays yet. The game's engine runs on the console without a picture, and the renderer draws the game's frames
-there on its own. The two are not joined yet. This repository holds their code, the measurements and the tools.
+there on its own. The two were never joined. This repository holds their code, the measurements and the tools.
 
 ![Switch](https://img.shields.io/badge/Nintendo%20Switch-homebrew-E60012?logo=nintendoswitch&logoColor=white)
 ![deko3d](https://img.shields.io/badge/graphics-deko3d-5586A4)
-![Status](https://img.shields.io/badge/status-exploring-lightgrey)
+![Status](https://img.shields.io/badge/status-stopped-lightgrey)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
 </div>
+
+> [!WARNING]
+> **This project stopped on 2026-12-28, and the repository is archived.** To play the game on a Switch, go to
+> [LoLrD/tlou-nx](https://github.com/LoLrD/tlou-nx), a separate port of the same game. Its author reports the prologue and
+> the beginning of Boston played on a first-model Switch, at 20 to 30 frames per second in handheld mode.
 
 > [!IMPORTANT]
 > There are no game files in this repository, and there will be none. Please don't ask for game files or built files in

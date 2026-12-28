@@ -5,7 +5,7 @@
   "system": "PS4",
   "type": "recomp",
   "project": "tlou-nx",
-  "status": "exploring",
+  "status": "paused",
   "targets": [
     "Switch"
   ],
@@ -27,9 +27,13 @@
   ],
   "links": [
     {
+      "label": "LoLrD/tlou-nx, a separate port of the same game to the Switch, further along",
+      "url": "https://github.com/LoLrD/tlou-nx"
+    },
+    {
       "label": "OlympusPort, God of War III Remastered on Switch, whose translator the study uses",
       "url": "https://github.com/KaueSantosOFC/OlympusPort"
     }
   ],
-  "notes": "Nothing plays yet. On the console: the engine held the title screen for 33 minutes at 60 frames per second without a picture, and the live renderer drew ten consecutive frames of the university, at 31 ms of GPU and 38 ms of CPU per frame in 960x540 with frozen cloth. Next: join the two."
+  "notes": "Stopped on 2026-12-28, see LoLrD/tlou-nx instead. Nothing plays. On the console: the engine held the title screen for 33 minutes at 60 frames per second without a picture, and the live renderer drew ten consecutive frames of the university, at 31 ms of GPU and 38 ms of CPU per frame in 960x540 with frozen cloth."
 }
